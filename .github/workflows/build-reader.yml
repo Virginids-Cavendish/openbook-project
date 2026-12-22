@@ -1,0 +1,117 @@
+name: Build OpenBook Reader (Rust)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'app/**'
+      - '启动.bat'
+      - 'tools/package_rust.py'
+      - '.github/workflows/build-reader.yml'
+      - 'README.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - '启动.bat'
+      - 'tools/package_rust.py'
+      - '.github/workflows/build-reader.yml'
+      - 'README.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x64
+            binary: app/target/release/openbook-server.exe
+          - runner: ubuntu-22.04
+            platform: linux-x64
+            binary: app/target/release/openbook-server
+          - runner: ubuntu-22.04-arm
+            platform: linux-arm64
+            binary: app/target/release/openbook-server
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Test locked Rust and shared reader
+        run: |
+          cargo +stable test --manifest-path app/Cargo.toml --locked --no-default-features
+          node --test app/tests/*.test.cjs
+      - name: Build reader without optional AI models
+        run: cargo +stable build --manifest-path app/Cargo.toml --locked --release --no-default-features
+      - name: Exercise Rust-only HTTP and startup contracts
+        if: runner.os == 'Linux'
+        run: |
+          python app/tests/startup.py --rust-bin "${{ matrix.binary }}"
+          python app/tests/contract.py --rust-bin "${{ matrix.binary }}" --direct --auth-offline
+          python app/tests/transaction_parity.py --rust-bin "${{ matrix.binary }}"
+      - name: Package and smoke-test the bundled reader
+        env:
+          PYTHONUTF8: "1"
+        run: python tools/package_rust.py --binary "${{ matrix.binary }}" --platform "${{ matrix.platform }}" --output-dir dist
+      - name: Upload validated reader
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbook-reader-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    # Only an explicit version tag may create a Release; ordinary main pushes
+    # and pull requests never receive contents:write.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ensure tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: openbook-reader-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the already-tested matching version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(--verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          # Existing releases are never overwritten by a repeated workflow.
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"

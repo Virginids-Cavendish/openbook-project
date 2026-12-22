@@ -36,8 +36,8 @@ def asset_for(project, block):
     if not isinstance(asset, str) or not asset or Path(asset).anchor:
         raise ValueError(f"{block['id']} 的图片应使用相对本书项目的路径")
     path = (project / asset).resolve()
-    if not path.is_relative_to(project) or not path.is_file():
-        raise ValueError(f"{block['id']} 的图片不在项目内或找不到：{asset}")
+    if not path.is_relative_to(project.resolve() / "数据" / "资源") or not path.is_file():
+        raise ValueError(f"{block['id']} 的图片应位于 数据/资源/ 且文件存在：{asset}")
     return path
 
 

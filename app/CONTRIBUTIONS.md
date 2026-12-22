@@ -4,9 +4,9 @@
 
 维护者把 JSON 放到有同一站内书目 ID 和底本版次的部署，先在 app/ 运行：
 
-    python -m core.contributions /path/to/改稿.json --data /path/to/data
+    ./target/release/openbook-server preflight /path/to/改稿.json --data /path/to/data
 
-Docker 部署可把包复制进容器临时目录，再在容器内用同一命令预检。结果按章号和段号给出旧底本、当前译文、拟改文字；冲突项保留两边，缺段、注码异常单列。旧版纯文字包也可读。插图列出核对用的原图标识、类型和大小，必须人工看图。BMP 和 AVIF 只能核对，若要上架，应先转换为站点支持的格式。预检只检查现有站内副本，不写入、不上架，也不自动合并。退出码 2 表示有冲突或无效条目，1 表示无法预检。
+Windows 也可用 `run.cmd preflight` 加相同参数；Docker 可把包复制进容器临时目录后用 `docker compose exec library openbook-server preflight`。结果按章号和段号给出旧底本、当前译文、拟改文字；冲突项保留两边，缺段、注码异常单列。旧版纯文字包也可读。插图列出核对用的原图标识、类型和大小，必须人工看图。BMP 和 AVIF 只能核对，若要上架，应先转换为站点支持的格式。预检只检查现有站内副本，不写入、不上架，也不自动合并。退出码 2 表示有冲突或无效条目，1 表示无法预检。
 
 想提书、认领章节或报告某段译文问题，可用 GitHub 议题模板；提交变更时由维护者看差异。未授权公开的书稿不要提交。
 

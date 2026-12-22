@@ -6,7 +6,8 @@ StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=%h/openbook-project/app
 Environment=OBL_BOOKS_DIR=%h/openbook-library
-ExecStart=%h/openbook-project/venv/bin/python -B -m uvicorn app:app --host 192.168.10.1 --port 8787 --no-proxy-headers --no-access-log
+Environment=OPENBOOK_HOST=127.0.0.1
+ExecStart=%h/openbook-project/app/target/release/openbook-server serve --host ${OPENBOOK_HOST} --port 8787
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes

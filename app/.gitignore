@@ -9,3 +9,6 @@ __pycache__/
 
 /target/
 *.tmp
+
+/openbook-server.exe
+/openbook-server

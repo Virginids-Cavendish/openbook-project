@@ -127,7 +127,7 @@ impl AuthManager {
         account.salt == entry.salt
     }
 
-    /// Compatibility with the Python global eight-failures-per-minute budget:
+    /// Global eight-failures-per-minute budget:
     /// one expensive verification at a time. Keeping the owned permit inside the
     /// blocking task prevents an abandoned HTTP request from freeing capacity
     /// before its scrypt computation and failure accounting finish.
@@ -195,7 +195,7 @@ mod parity_tests {
 
     const SALT: &str = "0102030405060708090a0b0c0d0e0f10";
     const PASSWORD: &str = "fictional-密码-fixture";
-    // Python hashlib.scrypt(...,n=32768,r=8,p=3,maxmem=80*1024*1024), 64 bytes.
+    // Account format: scrypt N=32768, r=8, p=3, 64 bytes.
     const HASH: &str = "b0c4cb395a562da903294e17ba7537dd0232c50b1870cef05d0f026e6e23a5d6a595485cbc00c8d514c28a1784185d3f9ba8c65bb48be523656dc8e6b892fd56";
 
     fn fixture() -> (tempfile::TempDir, AuthManager) {
@@ -206,7 +206,7 @@ mod parity_tests {
     }
 
     #[tokio::test]
-    async fn python_account_login_logout_and_password_reset() {
+    async fn account_login_logout_and_password_reset() {
         let (_dir, auth) = fixture();
         assert_eq!(password_hash(PASSWORD, SALT).unwrap(), HASH);
         let ip = "127.0.0.1".parse().unwrap();

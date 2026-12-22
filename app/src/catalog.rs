@@ -1,9 +1,8 @@
 use crate::store::{
-    ApiError, BookSummary, atomic_write_json, canonical_inside, chapter_paths, chapter_title, edition_text,
-    is_symlink, load_json, load_json_typed, load_site_book_stored, project_info, raw_blocks,
+    ApiError, BookSummary, canonical_inside, chapter_paths, chapter_title, edition_text,
+    load_json, load_json_typed, load_site_book_stored, raw_blocks,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,10 +24,6 @@ pub const EXACT_MAX_HITS_PER_BOOK: usize = 3;
 pub const EXACT_DEFAULT_LIMIT: usize = 30;
 pub const EXACT_MAX_LIMIT: usize = 50;
 
-pub fn preset_tags_vec() -> Vec<String> {
-    PRESET_TAGS.iter().map(|s| (*s).to_string()).collect()
-}
-
 /// Filters and deduplicates tags, preserving canonical `PRESET_TAGS` order.
 pub fn normalize_tags(raw: &[String]) -> Vec<String> {
     let set: HashSet<&str> = raw.iter().map(|s| s.trim()).collect();
@@ -37,282 +32,6 @@ pub fn normalize_tags(raw: &[String]) -> Vec<String> {
         .filter(|tag| set.contains(**tag))
         .map(|tag| (*tag).to_string())
         .collect()
-}
-
-/// Strictly validates that every provided tag is one of the 10 preset tags.
-pub fn validate_and_normalize_tags(raw: &[String]) -> Result<Vec<String>, ApiError> {
-    for tag in raw {
-        let trimmed = tag.trim();
-        if !PRESET_TAGS.contains(&trimmed) {
-            return Err(ApiError::bad_request(format!(
-                "包含不支持的预设标签：{}",
-                trimmed
-            )));
-        }
-    }
-    Ok(normalize_tags(raw))
-}
-
-fn strip_isbn_prefix(raw: &str) -> &str {
-    let s = raw.trim();
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("urn:isbn:") {
-        let skip = s.len() - rest.len();
-        return s[skip..].trim();
-    }
-    if lower.starts_with("isbn") {
-        let after = &s[4..];
-        let trimmed = after.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(':') {
-            return rest.trim();
-        }
-        if let Some(rest) = trimmed.strip_prefix('：') {
-            return rest.trim();
-        }
-        if after.starts_with(|c: char| c.is_whitespace() || c == '-') {
-            return trimmed.trim_start_matches('-').trim();
-        }
-    }
-    s
-}
-
-/// Normalizes an ISBN string by stripping optional `ISBN:`/`urn:isbn:` prefixes, hyphens,
-/// and spaces, then converting ASCII letters to uppercase (`X` in ISBN-10).
-pub fn normalize_isbn(raw: &str) -> String {
-    let body = strip_isbn_prefix(raw);
-    let mut out = String::with_capacity(body.len());
-    for ch in body.chars() {
-        if ch == '-' || ch == '–' || ch == '—' || ch.is_whitespace() {
-            continue;
-        }
-        out.push(ch.to_ascii_uppercase());
-    }
-    out
-}
-
-/// Validates and cleans an optional user-provided ISBN string for storage.
-/// Allows empty string, or <= 32 chars containing digits, hyphens, spaces, and optional trailing `X`/`x`.
-pub fn validate_and_clean_isbn(raw: &str) -> Result<String, ApiError> {
-    let stripped = strip_isbn_prefix(raw);
-    if stripped.is_empty() {
-        return Ok(String::new());
-    }
-    if stripped.chars().count() > 32 {
-        return Err(ApiError::bad_request("ISBN 长度不能超过 32 个字符"));
-    }
-    let mut cleaned = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
-        if ch.is_ascii_digit() || ch == '-' || ch == ' ' {
-            cleaned.push(ch);
-        } else if ch == 'x' || ch == 'X' {
-            cleaned.push('X');
-        } else {
-            return Err(ApiError::bad_request(
-                "ISBN 格式无效：仅允许数字、连字符 -、空格及末尾 X",
-            ));
-        }
-    }
-    let norm = normalize_isbn(&cleaned);
-    if norm.is_empty() {
-        return Ok(String::new());
-    }
-    // `X` is only valid as the final check character of an ISBN-10.
-    if let Some(pos) = norm.find('X') {
-        if pos != norm.len() - 1 {
-            return Err(ApiError::bad_request(
-                "ISBN 格式无效：字母 X 只能出现在末尾校验位",
-            ));
-        }
-    }
-    Ok(cleaned.trim().to_string())
-}
-
-/// Extracts a plausible ISBN string from an EPUB `<dc:identifier>` value.
-pub fn extract_epub_isbn(raw: &str, marked_isbn: bool) -> Option<String> {
-    let stripped = strip_isbn_prefix(raw);
-    if stripped.is_empty() {
-        return None;
-    }
-    let cleaned = validate_and_clean_isbn(stripped).ok()?;
-    let norm = normalize_isbn(&cleaned);
-    let looks_isbn13 = norm.len() == 13
-        && (norm.starts_with("978") || norm.starts_with("979"))
-        && norm.chars().all(|c| c.is_ascii_digit());
-    let looks_isbn10 = norm.len() == 10
-        && norm[..9].chars().all(|c| c.is_ascii_digit())
-        && norm
-            .chars()
-            .last()
-            .map(|c| c.is_ascii_digit() || c == 'X')
-            .unwrap_or(false);
-    if looks_isbn13 || looks_isbn10 || (marked_isbn && (norm.len() == 10 || norm.len() == 13)) {
-        Some(cleaned)
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MetadataUpdateRequest {
-    pub author: Option<String>,
-    pub isbn: Option<String>,
-    pub tags: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UpdatedMetadata {
-    pub author: String,
-    pub isbn: String,
-    pub tags: Vec<String>,
-}
-
-pub fn save_local_book_tags(folder: &Path, tags: &[String]) -> Result<Vec<String>, ApiError> {
-    let res = save_local_book_metadata(
-        folder,
-        &MetadataUpdateRequest {
-            author: None,
-            isbn: None,
-            tags: Some(tags.to_vec()),
-        },
-    )?;
-    Ok(res.tags)
-}
-
-pub fn save_site_book_tags(folder: &Path, tags: &[String]) -> Result<Vec<String>, ApiError> {
-    let res = save_site_book_metadata(
-        folder,
-        &MetadataUpdateRequest {
-            author: None,
-            isbn: None,
-            tags: Some(tags.to_vec()),
-        },
-    )?;
-    Ok(res.tags)
-}
-
-pub fn save_local_book_metadata(
-    folder: &Path,
-    upd: &MetadataUpdateRequest,
-) -> Result<UpdatedMetadata, ApiError> {
-    let info_path = folder.join("数据").join("项目.json");
-    if is_symlink(&info_path) {
-        return Err(ApiError::forbidden("项目配置路径异常"));
-    }
-    let mut map = project_info(folder);
-    if !map.contains_key("title") {
-        let fallback_title = folder
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("未命名")
-            .to_string();
-        map.insert("title".to_string(), Value::String(fallback_title));
-    }
-
-    if let Some(raw_author) = &upd.author {
-        let clean: String = raw_author.trim().chars().take(120).collect();
-        if clean.is_empty() {
-            map.remove("author");
-        } else {
-            map.insert("author".to_string(), Value::String(clean));
-        }
-    }
-    if let Some(raw_isbn) = &upd.isbn {
-        let clean = validate_and_clean_isbn(raw_isbn)?;
-        if clean.is_empty() {
-            map.remove("isbn");
-        } else {
-            map.insert("isbn".to_string(), Value::String(clean));
-        }
-    }
-    if let Some(raw_tags) = &upd.tags {
-        let normalized = validate_and_normalize_tags(raw_tags)?;
-        map.insert(
-            "tags".to_string(),
-            Value::Array(normalized.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    atomic_write_json(&info_path, &map)
-        .map_err(|e| ApiError::internal(format!("保存书目信息失败：{}", e)))?;
-
-    let author = map
-        .get("author")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let isbn = map
-        .get("isbn")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let tags = map
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            normalize_tags(
-                &arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default();
-
-    Ok(UpdatedMetadata { author, isbn, tags })
-}
-
-pub fn save_site_book_metadata(
-    folder: &Path,
-    upd: &MetadataUpdateRequest,
-) -> Result<UpdatedMetadata, ApiError> {
-    let book_json = folder.join("book.json");
-    if !book_json.is_file() || is_symlink(&book_json) {
-        return Err(ApiError::not_found("未找到书籍"));
-    }
-    let mut map = load_json_typed::<Map<String, Value>>(&book_json)
-        .map_err(|_| ApiError::internal("书籍元数据读取失败"))?;
-
-    if let Some(raw_author) = &upd.author {
-        let clean: String = raw_author.trim().chars().take(120).collect();
-        map.insert("author".to_string(), Value::String(clean));
-    }
-    if let Some(raw_isbn) = &upd.isbn {
-        let clean = validate_and_clean_isbn(raw_isbn)?;
-        map.insert("isbn".to_string(), Value::String(clean));
-    }
-    if let Some(raw_tags) = &upd.tags {
-        let normalized = validate_and_normalize_tags(raw_tags)?;
-        map.insert(
-            "tags".to_string(),
-            Value::Array(normalized.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    atomic_write_json(&book_json, &map)
-        .map_err(|e| ApiError::internal(format!("保存书目信息失败：{}", e)))?;
-
-    let author = map
-        .get("author")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let isbn = map
-        .get("isbn")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let tags = map
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            normalize_tags(
-                &arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default();
-
-    Ok(UpdatedMetadata { author, isbn, tags })
 }
 
 // =========================================================================
@@ -440,8 +159,6 @@ impl ExactSearchEngine {
         Self
     }
 
-    pub fn invalidate_book(&self, _folder: &Path) {}
-
     fn load_book_chapters(
         &self,
         folder: &Path,
@@ -532,10 +249,6 @@ impl ExactSearchEngine {
         }
 
         Arc::new(chapters)
-    }
-
-    pub fn trigger_warm(self: &Arc<Self>, _books: Vec<(PathBuf, BookSummary)>) {
-        // Deliberately disabled: read only on demand on low-memory devices.
     }
 
     fn scan_book_content(

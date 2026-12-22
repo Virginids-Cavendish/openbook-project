@@ -53,60 +53,46 @@ function privateTags(book){
     return Array.isArray(tags)?tags.filter(tag=>typeof tag==='string').slice(0,12):[];
   }catch{return []}
 }
-function meetsQuery(book,query,subject,mine,author,source){
-  const tags=book.public_tags||[];
-  if(subject&&!tags.some(tag=>normalizeTerm(tag)===subject))return false;
-  if(author&&normalizeTerm(book.author)!==author)return false;
-  if(source&&normalizeTerm(book.public_source)!==source)return false;
-  const fields=[book.title,book.author,book.public_source,...tags,...mine].map(normalizeTerm);
-  return normalizeTerm(query).split(/\s+/).every(word=>fields.some(field=>field.includes(word)));
+const relatedTerms = [
+  ['画画','学画','绘画','插画','原画','概念设计'],
+  ['精神分析','心理分析','无意识','潜意识'],
+  ['奇幻','魔幻','幻想小说'],
+  ['德国古典哲学','德国观念论','德国唯心主义'],
+  ['编程','程序员','计算机','软件开发'],
+  ['访谈','采访','对谈'],
+  ['传记','自传','回忆录'],
+  ['语法','文法'],
+];
+function matchesBook(book,query){
+  const fields=[book.title,book.author,book.public_source,...(book.public_tags||[]),...privateTags(book)].map(normalizeTerm);
+  const contains=word=>fields.some(field=>field.includes(word));
+  return query.split(/[\s,，、]+/).every(word=>{
+    if(contains(word))return true;
+    const term=word.replace(/^(?:我想|想要|想|找|看|读|学|一本|有关|关于|推荐|几本|了解)+/,'')
+      .replace(/(?:的书籍|的书|相关的书|的作品|方面的书|入门|[？?])+$/,'');
+    if(term&&contains(term))return true;
+    return relatedTerms.some(group=>group.includes(term)&&group.some(contains));
+  });
 }
-function showOptions(books,id,all,values){
-  const select=$(id),entries=new Map();
-  for(const book of books)for(const tag of values(book)){
-    const key=normalizeTerm(tag);
-    if(key&&!entries.has(key))entries.set(key,tag);
-  }
-  const next=[...entries].sort((a,b)=>a[1].localeCompare(b[1],'zh'));
-  const signature=JSON.stringify(next);
-  if(select.dataset.options!==signature){
-    const selected=select.value;
-    select.replaceChildren(new Option(all,''),...next.map(([key,label])=>new Option(label,key)));
-    if(entries.has(selected))select.value=selected;
-    select.dataset.options=signature;
-  }
-  return !!next.length;
-}
-function tagControls(card,book,mine){
-  const tags=book.public_tags||[];
-  if(tags.length){
-    const list=el('ul',null,'subject-tags');
-    list.setAttribute('aria-label','公开主题');
-    for(const tag of tags)list.append(el('li',tag));
-    card.append(list);
-  }
-  if(book.public_source)card.append(el('small','来源：'+book.public_source,'book-origin'));
-  const disclosure=el('details',null,'personal-tags');
-  const summary=el('summary',mine.length?'私人标签：'+mine.join('、'):'私人标签');
-  const form=el('form'),label=el('label','仅保存在此浏览器，用逗号分隔');
-  const input=el('input'),save=el('button','保存');
-  input.maxLength=400;input.value=mine.join('，');label.append(input);
-  save.type='submit';form.append(label,save);disclosure.append(summary,form);
-  form.onsubmit=e=>{
-    e.preventDefault();
-    const seen=new Set(),next=[];
-    for(const raw of input.value.split(/[,，、]/)){
-      const tag=raw.trim().slice(0,40),key=normalizeTerm(tag);
-      if(!key||seen.has(key))continue;
-      seen.add(key);next.push(tag);
-      if(next.length===12)break;
-    }
-    try{if(next.length)localStorage.setItem(privateKey(book),JSON.stringify(next));else localStorage.removeItem(privateKey(book))}
-    catch{message('此浏览器无法保存私人标签');return}
-    drawShelf();document.getElementById(summary.id)?.focus();message('私人标签已保存');
-  };
-  summary.id='private-tags-'+book.id;
-  card.append(disclosure);
+let searchTimer, searchGeneration=0, semanticIds=[];
+function searchShelf(){
+  const generation=++searchGeneration;
+  clearTimeout(searchTimer);
+  semanticIds=[];
+  drawShelf();
+  const query=$('#search').value.trim();
+  if(!query||query.length>500||shelf!=='site'||shelfOffline)return;
+  searchTimer=setTimeout(async()=>{
+    try{
+      const status=await api('search/status');
+      if(!status.enabled||generation!==searchGeneration)return;
+      const params=new URLSearchParams({mode:'semantic',shelf:'site',q:query});
+      const result=await api('search?'+params);
+      if(generation!==searchGeneration||shelf!=='site'||$('#shelf').hidden)return;
+      semanticIds=result.matched_book_ids||[];
+      drawShelf();
+    }catch{/* Local matches stay available when the index is offline. */}
+  },350);
 }
 function drawShelf(){
   const hasLocal=library.some(b=>b.local),hasSite=library.some(b=>!b.local);
@@ -114,16 +100,16 @@ function drawShelf(){
   $('#shelves').hidden=!(hasLocal&&hasSite);
   for(const btn of $('#shelves').children)btn.setAttribute('aria-pressed',String(btn.dataset.shelf===shelf));
   const books=library.filter(book=>!!book.local===(shelf==='local'));
-  $('#subject-filter').hidden=!showOptions(books,'#subject','全部主题',b=>b.public_tags||[]);
-  const authors=showOptions(books,'#author','全部作者',b=>[b.author]);
-  const sources=showOptions(books,'#source','全部来源',b=>[b.public_source]);
-  $('#extra-filters').hidden=!authors&&!sources;
-  $('#author').disabled=!authors;$('#source').disabled=!sources;
-  const query=$('#search').value,subject=$('#subject').value,author=$('#author').value,source=$('#source').value,grid=$('#grid');
+  const query=normalizeTerm($('#search').value),grid=$('#grid');
   grid.replaceChildren();
-  for(const b of books){
-    const mine=privateTags(b);
-    if(!meetsQuery(b,query,subject,mine,author,source))continue;
+  const results=query?books.filter(book=>matchesBook(book,query)):books;
+  if(query && shelf==='site'){
+    for(const id of semanticIds){
+      const book=books.find(b=>b.id===id&&b.public);
+      if(book&&!results.includes(book))results.push(book);
+    }
+  }
+  for(const b of results){
     const card=el('section',null,'card'),a=el('a'),cover=el('div',null,'cover cloth'+b.color);
     a.href=url(b.id,pref('obl.chapter.'+b.id)||b.start);
     const fallback=()=>{
@@ -137,7 +123,8 @@ function drawShelf(){
       img.onerror=fallback;img.src='/api/book/'+b.id+'/cover';cover.append(img);
     }else fallback();
     const meta=el('div',null,'meta');
-    meta.append(el('span',b.author),el('span',b.count+' 章'));
+    if(b.author)meta.append(el('span',b.author,'book-author'));
+    meta.append(el('span',b.count+' 章'));
     if(b.local&&b.editions.length>1){
       const select=el('select');
       select.setAttribute('aria-label',b.title+' · 译本');
@@ -147,7 +134,6 @@ function drawShelf(){
       meta.append(select);
     }else meta.append(el('span',b.edition));
     a.append(cover,el('h3',b.title));card.append(a,meta);
-    tagControls(card,b,mine);
     if(!b.local&&b.public===true&&window.isSecureContext&&OpenBookOffline.available){
       const controls=el('div',null,'offline-controls');
       const saved=savedBooks.has(b.id), pending=offlinePending.has(b.id);
@@ -179,7 +165,7 @@ function drawShelf(){
     grid.append(card);
   }
   $('#amount').textContent=grid.childElementCount+' 本';
-  $('#empty').textContent=(query.trim()||subject||author||source)?'没有符合条件的图书':'暂无图书';
+  $('#empty').textContent=(query.trim())?'没有符合条件的图书':'暂无图书';
   $('#empty').hidden=!!grid.childElementCount;
 }
 
@@ -207,7 +193,7 @@ async function route(){
       if(!await Reader.hide())return;
       if(kind==='read')history.replaceState(null,'','#/');
       renderedHash=location.hash;
-      $('#shelf').hidden=false;document.title='OpenBook Project';drawShelf();scrollTo(0,0);return;
+      $('#shelf').hidden=false;document.title='OpenBook Project';searchShelf();scrollTo(0,0);return;
     }
     shelf=active.local?'local':'site';
     const next=await api('book/'+id+(active.local?'?edition='+encodeURIComponent(editionOf(active)):''));
@@ -247,10 +233,9 @@ $('#loginForm').onsubmit=async e=>{
 
 $('#shelves').onclick=e=>{
   if(!e.target.dataset.shelf)return;
-  shelf=e.target.dataset.shelf;$('#search').value='';for(const id of ['#subject','#author','#source'])$(id).value='';drawShelf();
+  shelf=e.target.dataset.shelf;$('#search').value='';searchShelf();
 };
-$('#search').oninput=drawShelf;
-for(const id of ['#subject','#author','#source'])$(id).onchange=drawShelf;
+$('#search').oninput=searchShelf;
 window.onhashchange=()=>{document.querySelectorAll('dialog[open]').forEach(d=>d.close());route()};
 
 route();

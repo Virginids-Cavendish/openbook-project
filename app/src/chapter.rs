@@ -249,7 +249,7 @@ fn json_escape_ascii(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Canonical SHA-256 revision hash matching Python's `core.contribution_apply.revision`.
+/// Canonical SHA-256 revision hash over sorted, compact ASCII JSON.
 pub fn chapter_revision(translated: &BTreeMap<String, String>) -> String {
     let mut wire = String::with_capacity(translated.len() * 32 + 2);
     wire.push('{');
@@ -327,13 +327,13 @@ mod parity_tests {
     use super::*;
 
     #[test]
-    fn revision_matches_python_json_ascii_golden() {
+    fn revision_matches_canonical_ascii_json_golden() {
         let m = BTreeMap::from([
             ("😀".into(), "\u{7f}\u{1f}\u{80}\n雪😀".into()),
             ("a".into(), "a\t/b\"\\".into()),
             ("中文".into(), "汉字".into()),
         ]);
-        // Python: json.dumps(m, ensure_ascii=True,separators=(",",":"),sort_keys=True)
+        // Canonical JSON: ASCII escapes, sorted keys, compact separators.
         assert_eq!(chapter_revision(&m), "5fbb711cd7dceb767b5ea86dad50fc805294a9a2e5627ad6fdf2d2d383246ca1");
     }
 

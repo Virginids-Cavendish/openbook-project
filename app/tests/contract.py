@@ -1,7 +1,6 @@
-"""Independent HTTP parity tests using synthetic data only (Python is the oracle).
+"""Independent Rust HTTP contract tests using synthetic data only.
 
 Run from the project root:
-    python app/tests/contract.py --python-only
     python app/tests/contract.py --rust-bin app/target/debug/openbook-server
     python app/tests/contract.py --rust-bin ... --direct
 """
@@ -16,7 +15,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 from urllib.parse import quote
@@ -113,7 +111,6 @@ class Case:
     status: int
     mime: str = ""
     check: object = None
-    exact_body: bool = True
 
 
 def expect_secret_free(value):
@@ -168,9 +165,9 @@ def static_cases():
         Case("reader JS", "/web/reader.js", 200, "text/javascript"),
         Case("CSS", "/web/style.css", 200, "text/css"),
         Case("icon", "/web/icon.svg", 200, "image/svg+xml"),
-        Case("missing static", "/web/missing-resource.js", 404, exact_body=False),
-        Case("static traversal", "/web/%2e%2e/app.py", 404, exact_body=False),
-        Case("encoded static traversal", "/web/%2E%2E%2Fapp.py", 404, exact_body=False),
+        Case("missing static", "/web/missing-resource.js", 404),
+        Case("static traversal", "/web/%2e%2e/Cargo.toml", 404),
+        Case("encoded static traversal", "/web/%2E%2E%2FCargo.toml", 404),
     ]
 
 
@@ -185,16 +182,16 @@ def site_cases():
              200, "application/json", lambda value: value[0]["translated"] == ""),
         Case("cover", prefix + "/cover", 200, "image/png"),
         Case("figure", prefix + "/image/" + IMAGE, 200, "image/png"),
-        Case("missing book", "/api/book/missing", 404, exact_body=False),
-        Case("missing chapter", prefix + "/chapter/missing", 404, exact_body=False),
-        Case("missing image", prefix + "/image/" + "f"*32 + ".png", 404, exact_body=False),
-        Case("private book", private, 404, exact_body=False),
-        Case("private chapter", private + "/chapter/C001", 404, exact_body=False),
-        Case("private cover", private + "/cover", 404, exact_body=False),
-        Case("private image", private + "/image/" + IMAGE, 404, exact_body=False),
-        Case("encoded book traversal", "/api/book/%2E%2E%2Fprivate-book", 404, exact_body=False),
-        Case("encoded chapter traversal", prefix + "/chapter/%2e%2e%2fbook.json", 404, exact_body=False),
-        Case("encoded image traversal", prefix + "/image/%2e%2e%2fbook.json", 404, exact_body=False),
+        Case("missing book", "/api/book/missing", 404),
+        Case("missing chapter", prefix + "/chapter/missing", 404),
+        Case("missing image", prefix + "/image/" + "f"*32 + ".png", 404),
+        Case("private book", private, 404),
+        Case("private chapter", private + "/chapter/C001", 404),
+        Case("private cover", private + "/cover", 404),
+        Case("private image", private + "/image/" + IMAGE, 404),
+        Case("encoded book traversal", "/api/book/%2E%2E%2Fprivate-book", 404),
+        Case("encoded chapter traversal", prefix + "/chapter/%2e%2e%2fbook.json", 404),
+        Case("encoded image traversal", prefix + "/image/%2e%2e%2fbook.json", 404),
     ]
 
 
@@ -205,13 +202,13 @@ def direct_cases(key, image_name):
         Case("direct book", prefix, 200, "application/json", direct_detail),
         Case("direct edition switch", prefix + "?edition=V1", 200, "application/json",
              lambda value: value["edition"] == "V1" and value["toc"][1]["title"] == "旧章名"),
-        Case("direct invalid edition", prefix + "?edition=missing", 400, exact_body=False),
+        Case("direct invalid edition", prefix + "?edition=missing", 400),
         Case("direct chapter", prefix + "/chapter/C002", 200, "application/json",
              lambda value: value[2]["translated"] == "新章名" and value[3]["translated"] == "" and value[4]["image"] == image_name),
         Case("direct cover", prefix + "/cover", 200, "image/png"),
         Case("direct figure", prefix + "/image/" + image_name, 200, "image/png"),
-        Case("direct missing book", "/api/book/nonexistent", 404, exact_body=False),
-        Case("direct missing chapter", prefix + "/chapter/missing", 404, exact_body=False),
+        Case("direct missing book", "/api/book/nonexistent", 404),
+        Case("direct missing chapter", prefix + "/chapter/missing", 404),
     ]
 
 
@@ -232,21 +229,17 @@ def unused_port():
 
 
 @contextmanager
-def server(root, data, binary=None, direct=None, site_only_flag=True):
+def server(root, data, binary, direct=None, site_only_flag=True):
     port = unused_port()
     env = {k: v for k,v in os.environ.items() if not k.startswith("OBL_")}
     env["OBL_DATA"] = str(data)
     env["OBL_WEB_DIR"] = str(ROOT / "app/web")
     if direct:
         env["OBL_BOOKS_DIR"] = str(direct)
-    if binary:
-        command = [str(binary), "serve", "--host", "127.0.0.1", "--port", str(port)]
-        if not direct and site_only_flag:
-            command += ["--site-only"]
-    else:
-        command = [sys.executable, "-B", "-m", "uvicorn", "app:app",
-                   "--host", "127.0.0.1", "--port", str(port), "--no-access-log"]
-    name = ("rust" if binary else "python") + ("-direct" if direct else "-site") + ".log"
+    command = [str(binary), "serve", "--host", "127.0.0.1", "--port", str(port)]
+    if not direct and site_only_flag:
+        command += ["--site-only"]
+    name = "rust" + ("-direct" if direct else "-site") + ".log"
     with (root / name).open("w+") as log:
         proc = subprocess.Popen(command, cwd=ROOT / "app", env=env,
                                 stdout=log, stderr=subprocess.STDOUT)
@@ -284,7 +277,6 @@ def mime_type(headers):
 
 
 def execute(port, cases):
-    values = {}
     for case in cases:
         status, headers, body = request(port, case.path)
         assert status == case.status, f"{case.name}: expected {case.status}, got {status} {body[:300]}"
@@ -298,12 +290,19 @@ def execute(port, cases):
             assert headers.get("x-content-type-options") == "nosniff", f"{case.name}: nosniff"
             assert headers.get("referrer-policy") == "no-referrer", f"{case.name}: referrer policy"
             assert headers.get("content-security-policy"), f"{case.name}: missing CSP"
+        if status == 200:
+            if case.path == "/":
+                assert body == (ROOT / "app/web/index.html").read_bytes()
+            elif case.path == "/offline-worker.js":
+                assert body == (ROOT / "app/web/offline-worker.js").read_bytes()
+            elif case.path.startswith("/web/"):
+                assert body == (ROOT / "app" / case.path.lstrip("/")).read_bytes()
+            elif case.mime == "image/png":
+                assert body == PNG
         value = decode(case.mime, body)
         if case.check:
             assert case.check(value) is not False, f"{case.name}: explicit check failed"
-        values[case.name] = (status, value) if case.exact_body else (status,)
         print("  PASS", case.name)
-    return values
 
 
 def snapshot(path):
@@ -314,11 +313,12 @@ def snapshot(path):
             ("file", hashlib.sha256(obj.read_bytes()).hexdigest()) if obj.is_file() else
             ("dir", "")
         for obj in path.rglob("*")
+        if obj.relative_to(path).as_posix() != ".openbook-server.lock"
     }
 
 
 def rust_security(port, data, direct, read_only):
-    """Stricter Rust-only security invariants, not inherited Python behavior."""
+    """Security invariants for the reader service."""
     root = direct or data
     if not direct:
         outside = data.parent / "outside"
@@ -334,7 +334,7 @@ def rust_security(port, data, direct, read_only):
             "/api/book/public-book/image/" + malicious_image,
             "/api/book/public-book/chapter/%00",
             "/api/book/public-book/chapter/%252e%252e%252fbook.json",
-            "/web/%252e%252e%252fapp.py",
+            "/web/%252e%252e%252fCargo.toml",
             "/api/offline/book/private-book",
         ]
         for path in paths:
@@ -378,7 +378,7 @@ def rust_security(port, data, direct, read_only):
 
 
 def check_auth_offline(port):
-    """Opt-in parity once full auth and public offline endpoints exist."""
+    """Verify admin authentication and offline manifest contracts."""
     # Old account.json must work; credentials are synthetic and never printed.
     h = {"Content-Type": "application/json", "X-OBL": "1"}
     login = "/api/login"
@@ -427,8 +427,7 @@ def check_auth_offline(port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rust-bin", type=Path)
-    parser.add_argument("--python-only", action="store_true")
+    parser.add_argument("--rust-bin", type=Path, required=True)
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--without-site-only-flag", action="store_true",
                         help="for servers that infer site mode from OBL_DATA")
@@ -437,9 +436,7 @@ def main():
     parser.add_argument("--auth-offline", action="store_true",
                         help="opt in to full authentication and public offline manifest tests")
     args = parser.parse_args()
-    if bool(args.rust_bin) == args.python_only:
-        parser.error("choose --python-only or --rust-bin")
-    binary = args.rust_bin.resolve() if args.rust_bin else None
+    binary = args.rust_bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="openbook-contract-") as tmp:
         root = Path(tmp)
         dataset = site_fixture(root)
@@ -450,26 +447,18 @@ def main():
             book_root, key, image_name = direct_fixture(root)
             configurations.append((dataset, book_root, direct_cases(key, image_name)))
         for data, direct, cases in configurations:
-            print("Python oracle:", "direct" if direct else "site")
-            with server(root, data, direct=direct) as port:
-                expected = execute(port, cases)
+            print("Rust:", "direct" if direct else "site")
+            before = snapshot(data)
+            direct_before = snapshot(direct) if direct else None
+            with server(root, data, binary, direct, not args.without_site_only_flag) as port:
+                execute(port, cases)
+                assert snapshot(data) == before, "ordinary read/startup unexpectedly mutated fixture data"
+                if direct:
+                    assert snapshot(direct) == direct_before, "ordinary read/startup unexpectedly mutated direct data"
+                print("  PASS Rust startup/read immutability")
                 if args.auth_offline and not direct:
                     check_auth_offline(port)
-            if binary:
-                print("Rust:", "direct" if direct else "site")
-                before = snapshot(data)
-                direct_before = snapshot(direct) if direct else None
-                with server(root, data, binary, direct, not args.without_site_only_flag) as port:
-                    actual = execute(port, cases)
-                    assert snapshot(data) == before, "ordinary read/startup unexpectedly mutated fixture data"
-                    if direct:
-                        assert snapshot(direct) == direct_before, "ordinary read/startup unexpectedly mutated direct data"
-                    print("  PASS Rust startup/read immutability")
-                    if args.auth_offline and not direct:
-                        check_auth_offline(port)
-                    rust_security(port, data, direct, args.read_only)
-                for case in cases:
-                    assert expected[case.name] == actual[case.name], f"{case.name}: parity mismatch"
+                rust_security(port, data, direct, args.read_only)
     print("Contract checks completed.")
 
 

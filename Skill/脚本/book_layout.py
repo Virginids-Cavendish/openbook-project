@@ -6,7 +6,7 @@ SKILL = Path(__file__).resolve().parents[1]
 ROOT = SKILL.parent if SKILL.parent.name != "skills" or SKILL.parent.parent.name != ".agents" else SKILL.parents[2]
 
 
-if (ROOT / "app/library.py").is_file():
+if (ROOT / "app/Cargo.toml").is_file():
     ROOT = next((p for p in (ROOT.parent/"openbook-library", ROOT.parent/"书库") if p.is_dir()), ROOT.parent/"openbook-library")
 
 

@@ -2,7 +2,6 @@ mod cli;
 use clap::{Parser, Subcommand};
 use openbook_server::auth::set_password;
 use openbook_server::store::import_site_book;
-use openbook_server::upload::DEFAULT_UPSTREAM_REPO;
 use openbook_server::{AppConfig, AppState, build_router};
 use std::env;
 use std::fs;
@@ -17,7 +16,7 @@ const VERSION_STR: &str = concat!("OpenBook Project ", env!("CARGO_PKG_VERSION")
 #[derive(Parser)]
 #[command(name = "openbook-server", version = VERSION_STR, about = "OpenBook Project Rust Backend")]
 struct Cli {
-    /// Path to the existing Python frontend assets (no duplicate web tree required).
+    /// Path to the existing frontend assets.
     #[arg(long, global = true)]
     web_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -49,6 +48,10 @@ enum Commands {
     Password,
     /// 预检单本书籍；加 --apply 才导入站内未公开副本
     Import(cli::ImportArgs),
+    /// 交互式预检及确认导入
+    ImportInteractive,
+    /// 预检贡献包，不写入书库
+    Preflight { bundle: PathBuf, #[arg(long)] data: Option<PathBuf> },
     /// 按清单逐本预检；加 --apply 才导入站内未公开副本
     Batch(cli::BatchArgs),
     /// 离线批量预建语义向量分片（供低配/ARM64 设备 --query-only-vector 复用）
@@ -65,11 +68,12 @@ enum Commands {
         /// 同时索引站内已公开副本（<data-dir>/books）
         #[arg(long)]
         include_site: bool,
-    },}
+    },
+}
 
 fn resolve_app_root() -> PathBuf {
     if let Ok(cwd) = env::current_dir() {
-        for root in [cwd.clone(), cwd.join("APP"), cwd.join("app")] {
+        for root in [cwd.clone(), cwd.join("app")] {
             if root.join("web").join("index.html").is_file() {
                 return root;
             }
@@ -162,7 +166,22 @@ fn already_running(host: &str, port: u16) -> bool {
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
     let head = String::from_utf8_lossy(&buf[..n]);
-    head.contains("<title>OpenBook Project</title>") || head.contains("<title>开放书库</title>")
+    let headers = head.split("\r\n\r\n").next().unwrap_or("");
+    let version = format!("x-openbook-version: {}", env!("CARGO_PKG_VERSION"));
+    headers.lines().any(|line| line.eq_ignore_ascii_case("x-openbook-backend: rust"))
+        && headers.lines().any(|line| line.eq_ignore_ascii_case(&version))
+}
+
+fn lock_site_data(data_dir: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    let path = data_dir.join(".openbook-server.lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("拒绝符号链接服务锁".into());
+    }
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|e| format!("无法打开数据目录锁：{e}"))?;
+    file.try_lock().map_err(|e| format!("同一数据目录可能已有 OpenBook 服务运行；请先关闭旧服务：{e}"))?;
+    Ok(file)
 }
 
 fn open_browser(url: &str) {
@@ -330,6 +349,14 @@ async fn main() {
     });
 
     match cmd {
+        Commands::ImportInteractive => match cli::import_interactive(&data_dir) {
+            Ok(failed) => if failed { std::process::exit(2); },
+            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+        },
+        Commands::Preflight { bundle, data } => match openbook_server::contributions::run(data.as_deref().unwrap_or(&data_dir), &bundle) {
+            Ok((report, code)) => { println!("{}", serde_json::to_string_pretty(&report).expect("serialize report")); std::process::exit(i32::from(code)); },
+            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+        },
         Commands::IndexVectors {
             library_dir,
             data_dir: cli_data_dir,
@@ -374,15 +401,15 @@ async fn main() {
                 eprintln!("未找到现有前端资源，请通过 --web-dir 或 OBL_WEB_DIR 指定 web 目录");
                 std::process::exit(1);
             }
-            let legacy_books = env::var("OBL_BOOKS_DIR").unwrap_or_default();
-            let direct = !legacy_books.trim().is_empty();
+            let direct_books = env::var("OBL_BOOKS_DIR").unwrap_or_default();
+            let direct = !direct_books.trim().is_empty();
             if site_only && direct {
                 eprintln!("站内模式与 OBL_BOOKS_DIR 不能同时使用");
                 std::process::exit(1);
             }
 
             let books_dir = if direct {
-                let p = PathBuf::from(legacy_books.trim());
+                let p = PathBuf::from(direct_books.trim());
                 if !p.is_dir() {
                     eprintln!("OBL_BOOKS_DIR 不是有效目录：{}", p.display());
                     std::process::exit(1);
@@ -402,6 +429,39 @@ async fn main() {
                 }
             } else {
                 None
+            };
+
+            let display_host = if host == "::" || host == "::1" {
+                "[::1]"
+            } else {
+                "127.0.0.1"
+            };
+            let url = format!("http://{}:{}/", display_host, port);
+            if open && is_loopback_host(&host) && already_running(&host, port) {
+                println!("当前版本的 Rust 开放书库已在运行，正在打开书架。");
+                open_browser(&url);
+                return;
+            }
+
+            let bind_str = if host.contains(':') && !host.starts_with('[') {
+                format!("[{}]:{}", host, port)
+            } else {
+                format!("{}:{}", host, port)
+            };
+            let listener = match tokio::net::TcpListener::bind(&bind_str).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("无法监听 {}：{}。请停止占用端口的服务或选择其他端口。", bind_str, e);
+                    std::process::exit(1);
+                }
+            };
+
+            // Bind before any data operation so an occupied port never causes data writes.
+            let _data_lock = if direct { None } else {
+                match lock_site_data(&data_dir) {
+                    Ok(lock) => Some(lock),
+                    Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+                }
             };
 
             // Auto-import demo/ as public site book `sample` on first startup
@@ -432,23 +492,6 @@ async fn main() {
                 }
             }
 
-            let display_host = if host == "::" || host == "::1" {
-                "[::1]"
-            } else {
-                "127.0.0.1"
-            };
-            let url = format!("http://{}:{}/", display_host, port);
-            if open && already_running(&host, port) {
-                println!("开放书库已在运行，正在打开书架。");
-                open_browser(&url);
-                return;
-            }
-
-            let upstream_repo = env::var("OBL_UPSTREAM_LIBRARY_REPO")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_UPSTREAM_REPO.to_string());
-
             let vector_readonly = query_only_vector
                 || openbook_server::vector::env_flag_true("OBL_VECTOR_READONLY");
             let state = AppState::from_config(AppConfig {
@@ -458,26 +501,11 @@ async fn main() {
                 books_dir,
                 workspace: workspace.clone(),
                 direct,
-                upstream_repo,
-                command_runner: None,
                 embedder: None,
                 vector_readonly,
             });
             // Indexing is lazy: never warm private books or download models at service startup.
             let router = build_router(state);
-
-            let bind_str = if host.contains(':') && !host.starts_with('[') {
-                format!("[{}]:{}", host, port)
-            } else {
-                format!("{}:{}", host, port)
-            };
-            let listener = match tokio::net::TcpListener::bind(&bind_str).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("无法监听 {}：{}", bind_str, e);
-                    std::process::exit(1);
-                }
-            };
 
             println!("OpenBook Rust 服务已启动：{}", url);
             if let Some(ws) = &workspace {
@@ -512,15 +540,15 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_detect_workspace_from_rust_subdir_and_standalone() {
+    fn test_detect_workspace_from_app_and_standalone() {
         let tmp = TempDir::new().unwrap();
         let lib = tmp.path().join("openbook-library");
         fs::create_dir_all(lib.join("示例书").join("数据").join("原文")).unwrap();
 
-        // Case 1: running inside openbook-project/rust/ (grandparent sibling ../../openbook-library)
-        let nested_rust = tmp.path().join("openbook-project").join("rust");
-        fs::create_dir_all(&nested_rust).unwrap();
-        let found_nested = detect_workspace(&nested_rust, None).unwrap();
+        // Case 1: running inside openbook-project/app/ (grandparent sibling ../../openbook-library)
+        let nested_app = tmp.path().join("openbook-project").join("app");
+        fs::create_dir_all(&nested_app).unwrap();
+        let found_nested = detect_workspace(&nested_app, None).unwrap();
         assert_eq!(
             found_nested.as_deref(),
             Some(fs::canonicalize(&lib).unwrap().as_path())

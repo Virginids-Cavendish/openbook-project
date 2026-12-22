@@ -4,7 +4,7 @@
 
 ## Windows 快速使用
 
-安装 Python 3.11 或以上版本，解压后双击「启动.bat」。缺少依赖时会在本目录建立 .venv 并安装。打开 http://127.0.0.1:8787/ 即可阅读。
+按 [安装说明](RELEASE.md) 下载 Windows 程序包，解压后双击「启动.bat」。若从源码拉取，安装 Rust stable 后启动器会增量构建发布版。打开 http://127.0.0.1:8787/ 即可阅读。
 
 若旁边有「书库」工作区，本机启动后默认显示「本机」。书名下切换版本，进入工作台后也能在设置里选底本。原文和译文从项目目录读取，个人修改留在当前浏览器。进入「站内」可看已导入的副本。选择对外监听地址时不会自动加载本机书稿。
 
@@ -16,31 +16,16 @@
 
 ## 从仓库部署
 
-在项目目录执行以下命令。Windows 上可用 python 代替 python3。
+在主程序根目录构建：
 
 ~~~sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python library.py password
-python library.py serve --site-only
+cargo build --manifest-path app/Cargo.toml --locked --release --no-default-features
+cd app
+./target/release/openbook-server password
+./target/release/openbook-server serve --site-only
 ~~~
 
-也可用 Docker Compose。首次启动自动建立数据卷，未导入书籍时展示示例。
-
-~~~sh
-docker compose up -d --build
-docker compose exec library python library.py password
-~~~
-
-容器内导入时先将单书资料复制到容器内的临时目录，再执行导入命令。
-
-~~~sh
-docker compose cp ./demo library:/tmp/example
-docker compose exec library python library.py import
-~~~
-
-输入路径 /tmp/example，译本 V1。Python 的 `--site-only` 和容器模式都不加载旁边的本机工作稿，也不与 `OBL_BOOKS_DIR` 直读模式混用。默认只在主机回环地址开放应用端口。外网部署通过同源 HTTPS 反向代理访问，不开放公网直连端口。只运行一个进程。会话有效期 12 小时，重启后需重新登录。
+已有管理员密码时不需要重设。Docker Compose、Linux systemd 与低功耗 ARM 设备见 [部署说明](../deploy/README.md)。`--site-only` 和容器模式不加载旁边的本机工作稿，也不与 `OBL_BOOKS_DIR` 直读混用。默认监听回环地址；部署外网时用同源 HTTPS 反向代理。相同数据目录只运行一个服务进程。会话有效期 12 小时，重启后需重新登录。
 
 先用原创示例验收：匿名浏览能读已上架章节，不能打开未上架章节、封面和插图的直连地址，也不能修改站内译文。管理员在书架确认所选书及版次后才上架。公开前确认有权发布所选原文、译文和图片。
 
@@ -57,16 +42,16 @@ docker compose exec library python library.py import
 ~~~
 
 ~~~sh
-python library.py batch --manifest books.json
-python library.py batch --manifest books.json --apply
+./target/release/openbook-server batch --manifest books.json
+./target/release/openbook-server batch --manifest books.json --apply
 ~~~
 
-第一条只预检，在终端输出本地封面路径、首章节选、缺译和缺图提示，不写入站内书库。第二条把通过的书导入为未上架副本；仍需管理员逐本选定书和版次上架。单本失败不阻断其他书，退出码为 2 表示批内有失败；把失败项单独留在清单里即可重试。同一书目与版次、相同内容重复导入会跳过；内容变了则保留站内原有记录，另建版次再导入。清单和报告可能含未发布书稿信息，只供本地使用。
+第一条只预检并输出结果，不写入站内书库。第二条把通过的书导入为未上架副本；仍需管理员逐本选定书和版次上架。单本失败不阻断其他书，退出码为 2 表示批内有失败；把失败项单独留在清单里即可重试。同一书目与版次、相同内容重复导入会跳过；内容变了则保留站内原有记录，另建版次再导入。清单和报告可能含未发布书稿信息，只供本地使用。
 
 
 ## 书架搜索与标签
 
-按书名、作者、标签或来源搜索；主题可直接筛选，作者和来源收在「更多筛选」，各条件可以组合。主题来自书稿 `数据/项目.json` 的 `public_tags` 字符串数组，来源来自明确填写的 `public_source` 文本，来源仅显示为文本，不生成链接，也不是认证标识。只填写获准公开的信息；导入会带入这些字段，其他内部备注不会进入书架。私人标签只保存在当前浏览器，不随书稿上传或导出。
+在「搜书」里输入书名、作者、主题或来源，多个词用空格分隔。书架会匹配常用近义词。站内启用向量索引后，还会补充语义搜索结果。公开主题和来源分别取自 `数据/项目.json` 的 `public_tags` 和 `public_source`。
 
 想建自己的版本，可 fork [开放书库书稿仓库](https://github.com/Jangtsorngnan/openbook-library)，按统一格式维护有权分享的书稿；发回上游仍需提交变更并经维护者审核。站内不会替你 fork 或发布 GitHub 内容。
 
@@ -76,16 +61,21 @@ python library.py batch --manifest books.json --apply
 
 ## 本地部署与局域网访问
 
-主程序与书库放到用户目录下，分别命名为 openbook-project 和 openbook-library。在主程序根目录运行以下命令。部署前按设备热点地址调整服务文件，连接热点的设备均能阅读。
+主程序与书库分开存放。Linux ARM、局域网监听、Docker 数据卷升级与恢复见 [部署说明](../deploy/README.md)。不要移动或删除 `app/data`。
+
+书稿变更用 Git 管理，浏览器里的个人修改仍需导出。[书籍格式](FORMAT.md) · [Skill](../Skill/SKILL.md)
+
+## 开发验证
+
+在仓库根目录检查 Rust 和共享读者界面（测试脚本是开发工具，安装包不需要它们）：
 
 ~~~sh
-python3 -m venv venv
-venv/bin/pip install -r app/requirements.txt
-mkdir -p ~/.config/systemd/user
-cp deploy/openbook.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now openbook.service
+cargo test --manifest-path app/Cargo.toml --locked --no-default-features
+cargo build --manifest-path app/Cargo.toml --locked --release --no-default-features
+python app/tests/startup.py --rust-bin app/target/release/openbook-server
+python app/tests/contract.py --rust-bin app/target/release/openbook-server --direct --auth-offline
+python app/tests/transaction_parity.py --rust-bin app/target/release/openbook-server
+node --test app/tests/*.test.cjs
 ~~~
 
-书稿变更用 Git 管理，浏览器里的个人修改仍需导出。 [书籍格式](FORMAT.md) · [Skill](../Skill/SKILL.md)
-
+安装 Playwright 与 Chromium 后可运行 `app/tests/browser_parity.py` 和 `app/tests/offline-browser.py`，测试合成数据，不使用真实书稿。性能验证见 `tools/benchmark_reader.py`。

@@ -1,6 +1,7 @@
 # OpenBook Project
 
 - 面向贡献者的产品目标与合入约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- Rust 是唯一服务端和运行/测试基准；只实现当前产品需要的功能，历史版本由 Git 管理。独立 Skill 与开发工具不属于运行依赖。
 - 阅读优先。保留纯读、对照、工作台和参照区。界面只放当前动作需要的内容。
 - 书稿先读 [Skill](Skill/SKILL.md)。公共规则只维护一份，修改格式时同步更新阅读器、示例与 Skill。
 - 开始前看 git status，按功能提交，验证后更新 TODO.md。推送前核对目标仓库，禁止强推。

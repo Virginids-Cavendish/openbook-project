@@ -280,7 +280,7 @@ pub fn tags_from_project_info(info: &Map<String, Value>) -> Vec<String> {
 }
 
 
-/// Main Python's explicitly public discovery contract. Older tags/isbn/internal notes
+/// Explicit public discovery metadata contract. Older tags/isbn/internal notes
 /// remain in storage but are not part of the public reader metadata.
 fn discovery_fields(info: &Map<String, Value>) -> (Vec<String>, String) {
     let mut tags = Vec::new();

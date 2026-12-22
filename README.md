@@ -3,7 +3,7 @@
 <h1 align="center">OpenBook Project</h1>
 <p align="center">打开一本书，读译文，随时对照原文。不满意这一句？我们一起来改。</p>
 <p align="center">
-  <a href="https://github.com/Jangtsorngnan/openbook-project/archive/refs/heads/main.zip"><strong>下载阅读器</strong></a>
+  <a href="https://github.com/Jangtsorngnan/openbook-project/archive/refs/heads/main.zip"><strong>下载源码</strong></a>
   · <a href="https://github.com/Jangtsorngnan/openbook-library">书库</a>
   · <a href="Skill/SKILL.md">Skill</a>
   · <a href="TODO.md">进度</a>
@@ -24,7 +24,7 @@
 
 ## 开始阅读
 
-Windows 安装 Python 3.11 或更高版本，解压后双击「启动.bat」。自带一本示例书。
+Windows 从 [Actions](https://github.com/Jangtsorngnan/openbook-project/actions) 下载已通过构建的 Windows 程序包，解压后双击「启动.bat」。源码使用 Rust stable 构建。自带一本示例书。
 
 想读更多？把 [书库](https://github.com/Jangtsorngnan/openbook-library) 解压到程序旁边，文件夹命名为 <code>openbook-library</code>，重新启动。
 
@@ -38,7 +38,7 @@ Windows 安装 Python 3.11 或更高版本，解压后双击「启动.bat」。�
 
 [贡献指南](CONTRIBUTING.md) · [部署与管理](app/README.md) · [数据标准](Skill/数据标准.md) · [开发约定](AGENTS.md)
 
-本机版本：运行 `python app/library.py --version`。Rust 0.2.0-dev.1 后端开发预览见 [Rust 后端](app/RUST.md)；当前默认启动仍使用 Python。版本带 `-dev` 表示还在开发验证。
+本机版本：运行 `app\run.cmd --version`（Linux 用 `app/target/release/openbook-server --version`）。安装包与源码构建见 [安装说明](app/RELEASE.md)。版本带 `-dev` 表示还在开发验证。
 
 程序代码和自行编写的配套技术文档采用 [MIT License](LICENSE)。第三方依赖、素材及书稿不因本协议改变原有授权。
 

@@ -1,9 +1,6 @@
 use crate::AppState;
 use crate::auth::{LoginError, SESSION_COOKIE, SESSION_TTL_SECS};
-use crate::catalog::{
-    ExactSearchField, ExactSearchResponse, MetadataUpdateRequest,
-    save_local_book_metadata, save_local_book_tags, save_site_book_metadata, save_site_book_tags,
-};
+use crate::catalog::{ExactSearchField, ExactSearchResponse};
 use crate::vector::VectorSearchResponse;
 use crate::chapter::{
     EditPayload, chapter_revision, plan_contribution, validate_single_edit,
@@ -15,11 +12,7 @@ use crate::store::{
     re_image_name, re_local_key, re_site_key, site_meta_from_stored, site_summary_from_stored,
     public_summary_value, public_meta_value,
 };
-use crate::upload::{
-    UploadSubmitRequest, check_gh_status, preview_upload, submit_upload,
-};
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -501,52 +494,6 @@ pub async fn get_image(
     }
 }
 
-pub async fn get_asset(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    AxumPath((key, rel)): AxumPath<(String, String)>,
-) -> Response {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
-        return api_error_response(ApiError::not_found("资源不存在"));
-    }
-    for comp in Path::new(&rel).components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return api_error_response(ApiError::not_found("资源不存在"));
-        }
-    }
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let (folder, _) = resolve_book(&st, peer, &headers, &key, None, Action::Read)?;
-        let res_root = folder.join("数据").join("资源");
-        let candidate = res_root.join(&rel);
-        let canon = canonical_inside(&candidate, &res_root)
-            .ok_or_else(|| ApiError::not_found("资源不存在"))?;
-        if !canon.is_file() {
-            return Err(ApiError::not_found("资源不存在"));
-        }
-        Ok(canon)
-    })
-    .await;
-    match res {
-        Ok(Ok(path)) => {
-            let csp = if path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("svg"))
-                .unwrap_or(false)
-            {
-                Some(SANDBOX_SVG_CSP)
-            } else {
-                None
-            };
-            serve_file(&path, csp)
-        }
-        Ok(Err(e)) => api_error_response(e),
-        Err(_) => api_error_response(ApiError::internal("读取资源失败")),
-    }
-}
-
 pub async fn get_offline_book(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -647,7 +594,6 @@ pub async fn patch_chapter_edit(
         tr.insert(body.id, body.text);
         atomic_write_json(&path, &tr)
             .map_err(|e| ApiError::internal(format!("保存译文失败：{}", e)))?;
-        st.exact_search.invalidate_book(&folder);
         Ok::<(), ApiError>(())
     })
     .await;
@@ -738,7 +684,6 @@ pub async fn patch_contributions_apply(
             .map_err(|e| ApiError::internal(format!("写入撤销记录失败：{}", e)))?;
         atomic_write_json(&path, &after)
             .map_err(|e| ApiError::internal(format!("写入合入译文失败：{}", e)))?;
-        st.exact_search.invalidate_book(&folder);
         Ok::<String, ApiError>(handle)
     })
     .await;
@@ -801,7 +746,6 @@ pub async fn patch_contributions_undo(
                 .map_err(|e| ApiError::internal(format!("恢复译文失败：{}", e)))?;
         }
         let _ = fs::remove_file(&journal_path);
-        st.exact_search.invalidate_book(&folder);
         Ok::<(), ApiError>(())
     })
     .await;
@@ -813,130 +757,7 @@ pub async fn patch_contributions_undo(
     }
 }
 
-// ---------- Tags & Cross-Book Search Routes ----------
-
-#[derive(Deserialize)]
-pub struct TagsUpdateRequest {
-    pub tags: Vec<String>,
-}
-
-pub async fn put_book_tags(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    AxumPath(key): AxumPath<String>,
-    Json(body): Json<TagsUpdateRequest>,
-) -> Response {
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let _guard = st.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let admin = is_admin_req(&st, &headers);
-        let local_req = is_local_request(&st, peer, &headers);
-
-        if st.direct {
-            return Err(ApiError::forbidden("直读模式不允许修改标签"));
-        }
-
-        // Check local workspace book first
-        if local_req && re_local_key().is_match(&key) {
-            if let Some(root_dir) = st.workspace.as_deref() {
-                if let Some(folder) = direct_folders(root_dir, &st.app_root)
-                    .into_iter()
-                    .find(|f| direct_id(f) == key)
-                {
-                    let saved = save_local_book_tags(&folder, &body.tags)?;
-                    return Ok((key, saved));
-                }
-            }
-        }
-
-        // Otherwise site book: requires admin login
-        if !admin {
-            return Err(ApiError::forbidden("修改站内书籍标签需要管理员登录"));
-        }
-        if !re_site_key().is_match(&key) {
-            return Err(ApiError::not_found("未找到书籍"));
-        }
-        let folder = st.books_dir.join(&key);
-        let Some(canon_folder) = canonical_inside(&folder, &st.books_dir) else {
-            return Err(ApiError::not_found("未找到书籍"));
-        };
-        let saved = save_site_book_tags(&canon_folder, &body.tags)?;
-        Ok((key, saved))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((id, tags))) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "id": id, "tags": tags })),
-        )
-            .into_response(),
-        Ok(Err(e)) => api_error_response(e),
-        Err(_) => api_error_response(ApiError::internal("保存标签失败")),
-    }
-}
-
-pub async fn put_book_metadata(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    AxumPath(key): AxumPath<String>,
-    Json(body): Json<MetadataUpdateRequest>,
-) -> Response {
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let _guard = st.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let admin = is_admin_req(&st, &headers);
-        let local_req = is_local_request(&st, peer, &headers);
-
-        if st.direct {
-            return Err(ApiError::forbidden("直读模式不允许修改书目信息"));
-        }
-
-        if local_req && re_local_key().is_match(&key) {
-            if let Some(root_dir) = st.workspace.as_deref() {
-                if let Some(folder) = direct_folders(root_dir, &st.app_root)
-                    .into_iter()
-                    .find(|f| direct_id(f) == key)
-                {
-                    let updated = save_local_book_metadata(&folder, &body)?;
-                    return Ok((key, updated));
-                }
-            }
-        }
-
-        if !admin {
-            return Err(ApiError::forbidden("修改站内书目信息需要管理员登录"));
-        }
-        if !re_site_key().is_match(&key) {
-            return Err(ApiError::not_found("未找到书籍"));
-        }
-        let folder = st.books_dir.join(&key);
-        let Some(canon_folder) = canonical_inside(&folder, &st.books_dir) else {
-            return Err(ApiError::not_found("未找到书籍"));
-        };
-        let updated = save_site_book_metadata(&canon_folder, &body)?;
-        Ok((key, updated))
-    })
-    .await;
-
-    match res {
-        Ok(Ok((id, updated))) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "id": id,
-                "author": updated.author,
-                "isbn": updated.isbn,
-                "tags": updated.tags
-            })),
-        )
-            .into_response(),
-        Ok(Err(e)) => api_error_response(e),
-        Err(_) => api_error_response(ApiError::internal("保存书目信息失败")),
-    }
-}
+// ---------- Cross-Book Search Routes ----------
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
@@ -1033,153 +854,5 @@ pub async fn get_search(
         Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
         Ok(Err(e)) => api_error_response(e),
         Err(_) => api_error_response(ApiError::internal("搜索服务执行失败")),
-    }
-}
-
-// ---------- Upload to Author's openbook-library Routes ----------
-
-pub async fn get_upload_status(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    let local_req = is_local_request(&state, peer, &headers);
-    let workspace_ready = local_req
-        && state
-            .workspace
-            .as_deref()
-            .map(|p| p.is_dir())
-            .unwrap_or(false);
-    let upstream = state.upstream_repo.clone();
-    let ws_str = if workspace_ready {
-        state
-            .workspace
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-    } else {
-        None
-    };
-
-    if !workspace_ready {
-        return (
-            StatusCode::OK,
-            Json(crate::upload::UploadStatusResponse {
-                enabled: false,
-                workspace_ready: false,
-                workspace_dir: None,
-                upstream_repo: upstream,
-                gh: crate::upload::GhStatus {
-                    installed: false,
-                    authenticated: false,
-                    username: None,
-                    message: "当前为只读/站内模式，未开放本机书库上传".to_string(),
-                },
-            }),
-        )
-            .into_response();
-    }
-
-    let runner = state.command_runner.clone();
-    let gh = tokio::task::spawn_blocking(move || check_gh_status(runner.as_ref()))
-        .await
-        .unwrap_or(crate::upload::GhStatus {
-            installed: false,
-            authenticated: false,
-            username: None,
-            message: "检测 GitHub CLI 状态失败".to_string(),
-        });
-
-    (
-        StatusCode::OK,
-        Json(crate::upload::UploadStatusResponse {
-            enabled: true,
-            workspace_ready: true,
-            workspace_dir: ws_str,
-            upstream_repo: upstream,
-            gh,
-        }),
-    )
-        .into_response()
-}
-
-#[derive(Deserialize)]
-pub struct UploadPreviewQuery {
-    pub filename: Option<String>,
-}
-
-pub async fn post_upload_preview(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<UploadPreviewQuery>,
-    body: Bytes,
-) -> Response {
-    if !is_local_request(&state, peer, &headers) {
-        return api_error_response(ApiError::forbidden("仅在本机工作区模式下开放上传书本"));
-    }
-    let Some(ws_dir) = state.workspace.clone().filter(|p| p.is_dir()) else {
-        return api_error_response(ApiError::forbidden("本机书库目录未就绪"));
-    };
-
-    let filename = query
-        .filename
-        .or_else(|| {
-            headers
-                .get("x-upload-filename")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from)
-        })
-        .unwrap_or_default();
-    if filename.trim().is_empty() {
-        return api_error_response(ApiError::bad_request("缺少上传文件名参数"));
-    }
-
-    let data_root = state.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        preview_upload(&body, &filename, &data_root, &ws_dir)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(e)) => api_error_response(e),
-        Err(_) => api_error_response(ApiError::internal("文件解析失败")),
-    }
-}
-
-pub async fn post_upload_submit(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<UploadSubmitRequest>,
-) -> Response {
-    if !is_local_request(&state, peer, &headers) {
-        return api_error_response(ApiError::forbidden("仅在本机工作区模式下开放上传书本"));
-    }
-    let Some(ws_dir) = state.workspace.clone().filter(|p| p.is_dir()) else {
-        return api_error_response(ApiError::forbidden("本机书库目录未就绪"));
-    };
-
-    let data_root = state.data_dir.clone();
-    let upstream = state.upstream_repo.clone();
-    let runner = state.command_runner.clone();
-    let ws_for_vec = ws_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        submit_upload(req, &data_root, &ws_dir, &upstream, runner)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(resp)) => {
-            // Trigger incremental background vectorization for the newly uploaded book.
-            let new_folder = ws_for_vec.join(&resp.folder);
-            state.exact_search.invalidate_book(&new_folder);
-            if let Ok(Some(sum)) = local_summary(&new_folder, None, false) {
-                state.vector_engine.trigger_index_book(new_folder, sum);
-            }
-            (StatusCode::OK, Json(resp)).into_response()
-        }
-        Ok(Err(e)) => api_error_response(e),
-        Err(_) => api_error_response(ApiError::internal("提交上传失败")),
     }
 }

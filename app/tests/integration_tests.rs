@@ -1,23 +1,20 @@
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
-use encoding_rs::GB18030;
 use http_body_util::BodyExt;
 use openbook_server::auth::set_password;
 use openbook_server::catalog::normalize_tags;
 use openbook_server::store::{atomic_write_json, import_site_book};
-use openbook_server::upload::{CmdOutput, CommandRunner, validate_static_svg};
 use openbook_server::{AppConfig, AppState, build_router};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Cursor, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(feature = "semantic-cloud")]
+use std::sync::Mutex;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
 
 use openbook_server::vector::{
     Embedder, EmbedderInfo, l2_normalize, slugify_model,
@@ -96,107 +93,6 @@ impl Embedder for MockConceptEmbedder {
         Ok(Self::vec_for(query))
     }
 }
-fn valid_png_bytes() -> Vec<u8> {
-    // Minimal valid 1x1 PNG header + chunks
-    vec![
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE,
-    ]
-}
-
-fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut zw = ZipWriter::new(&mut buf);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (name, data) in entries {
-            zw.start_file(*name, opts).unwrap();
-            zw.write_all(data).unwrap();
-        }
-        zw.finish().unwrap();
-    }
-    buf.into_inner()
-}
-
-struct MockRunner {
-    authenticated: bool,
-    upstream_has_folder: Option<String>,
-    calls: Mutex<Vec<String>>,
-}
-
-impl MockRunner {
-    fn new(authenticated: bool, upstream_has_folder: Option<&str>) -> Arc<Self> {
-        Arc::new(Self {
-            authenticated,
-            upstream_has_folder: upstream_has_folder.map(String::from),
-            calls: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn recorded(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl CommandRunner for MockRunner {
-    fn run(&self, program: &str, args: &[&str], _cwd: Option<&Path>) -> Result<CmdOutput, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("{} {}", program, args.join(" ")));
-
-        if program == "gh" && args.first() == Some(&"auth") {
-            if self.authenticated {
-                return Ok(CmdOutput {
-                    success: true,
-                    status_code: Some(0),
-                    stdout: "github.com\n  ✓ Logged in to github.com account mock-user (keyring)\n"
-                        .to_string(),
-                    stderr: String::new(),
-                });
-            }
-            return Ok(CmdOutput {
-                success: false,
-                status_code: Some(1),
-                stdout: String::new(),
-                stderr: "not logged in".to_string(),
-            });
-        }
-
-        if program == "gh" && args.starts_with(&["repo", "clone"]) {
-            // args[3] is target clone directory
-            let target = PathBuf::from(args[3]);
-            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            if let Some(existing) = &self.upstream_has_folder {
-                fs::create_dir_all(target.join(existing)).map_err(|e| e.to_string())?;
-            }
-            return Ok(CmdOutput {
-                success: true,
-                status_code: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-
-        if program == "gh" && args.starts_with(&["pr", "create"]) {
-            return Ok(CmdOutput {
-                success: true,
-                status_code: Some(0),
-                stdout: "https://github.com/Jangtsorngnan/openbook-library/pull/999\n".to_string(),
-                stderr: String::new(),
-            });
-        }
-
-        Ok(CmdOutput {
-            success: true,
-            status_code: Some(0),
-            stdout: String::new(),
-            stderr: String::new(),
-        })
-    }
-}
-
 struct TestEnv {
     _tmp: TempDir,
     data_dir: PathBuf,
@@ -228,14 +124,13 @@ impl TestEnv {
         }
     }
 
-    fn state(&self, site_only: bool, runner: Option<Arc<dyn CommandRunner>>) -> Arc<AppState> {
-        self.state_with_embedder(site_only, runner, Some(MockConceptEmbedder::new("default-mock")))
+    fn state(&self, site_only: bool) -> Arc<AppState> {
+        self.state_with_embedder(site_only, Some(MockConceptEmbedder::new("default-mock")))
     }
 
     fn state_with_embedder(
         &self,
         site_only: bool,
-        runner: Option<Arc<dyn CommandRunner>>,
         embedder: Option<Arc<dyn Embedder>>,
     ) -> Arc<AppState> {
         AppState::from_config(AppConfig {
@@ -249,8 +144,6 @@ impl TestEnv {
                 Some(self.workspace_dir.clone())
             },
             direct: false,
-            upstream_repo: "Jangtsorngnan/openbook-library".to_string(),
-            command_runner: runner,
             embedder,
             vector_readonly: false,
         })
@@ -328,9 +221,8 @@ async fn send_json(
 }
 
 #[test]
-fn test_unit_chapter_validation_and_folder_sanitization() {
+fn test_unit_chapter_validation() {
     use openbook_server::chapter::{chapter_revision, validate_chapter};
-    use openbook_server::upload::sanitize_book_folder_name;
     use std::collections::BTreeMap;
 
     // Duplicate IDs rejected
@@ -357,12 +249,7 @@ fn test_unit_chapter_validation_and_folder_sanitization() {
     let r1 = chapter_revision(&m);
     assert_eq!(r1.len(), 64);
 
-    // Folder sanitization blocks traversal, Windows reserved names, and leading dots
-    assert!(sanitize_book_folder_name("../escape").is_err());
-    assert!(sanitize_book_folder_name(".hidden").is_err());
-    assert!(sanitize_book_folder_name("CON").is_err());
-    assert!(sanitize_book_folder_name("a:b").is_err());
-    assert_eq!(sanitize_book_folder_name("  黑格尔导论  ").unwrap(), "黑格尔导论");
+
 }
 
 fn loopback() -> SocketAddr {
@@ -413,7 +300,7 @@ async fn test_core_reader_books_chapter_and_numeric_version_inheritance() {
         &[],
     );
 
-    let router = build_router(env.state(false, None));
+    let router = build_router(env.state(false));
     let (st, _, books_resp) = send_json(&router, Method::GET, "/api/books", loopback(), None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(books_resp.get("preset_tags").is_none());
@@ -517,7 +404,7 @@ async fn test_admin_login_rate_limit_edit_contributions_and_offline() {
     .unwrap();
 
     set_password(&env.data_dir.join("account.json"), "correct-admin-password-2026").unwrap();
-    let router = build_router(env.state(true, None));
+    let router = build_router(env.state(true));
 
     // Unpublished book is hidden from guest
     let (st, _, _) = send_json(&router, Method::GET, "/api/book/demo-site", loopback(), None, None).await;
@@ -554,7 +441,7 @@ async fn test_admin_login_rate_limit_edit_contributions_and_offline() {
     assert!(set_cookie.contains("SameSite=Strict"));
     let cookie = set_cookie.split(';').next().unwrap().to_string();
 
-    // Python compatibility: eight failed attempts are a global budget across IPs.
+    // Authentication contract: eight failed attempts are a global budget across IPs.
     let bad_ip: SocketAddr = "127.0.0.2:40000".parse().unwrap();
     for _ in 0..8 {
         let (st, _, _) = send_json(
@@ -722,7 +609,7 @@ async fn test_admin_login_rate_limit_edit_contributions_and_offline() {
 #[tokio::test]
 async fn test_security_middleware_csrf_and_streaming_body_limit() {
     let env = TestEnv::new();
-    let router = build_router(env.state(false, None));
+    let router = build_router(env.state(false));
 
     // Missing X-OBL header -> 403
     let (st, _, _) = send_req(
@@ -864,7 +751,7 @@ async fn test_tags_and_cross_book_search_with_visibility_isolation() {
     fs::remove_dir_all(&secret_src).unwrap();
 
     set_password(&env.data_dir.join("account.json"), "search-admin-password-2026").unwrap();
-    let state = env.state(false, None);
+    let state = env.state(false);
     state.vector_engine.trigger_sync_all(state.all_indexable_books().into_iter()
         .filter(|(_, book)| book.public && !book.local).collect());
     state.vector_engine.wait_idle();
@@ -971,7 +858,7 @@ async fn test_tags_and_cross_book_search_with_visibility_isolation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(secret_exact["total_books"], 0);
 
-    // The upstream-only tag editor is not mounted by the migration preview.
+    // Book tags are managed as source metadata; there is no HTTP tag mutation endpoint.
     let (_, _, books_resp) = send_json(&router, Method::GET, "/api/books", loopback(), None, None).await;
     let fin_id = books_resp["books"].as_array().unwrap().iter()
         .find(|b| b["title"] == "货币金融导论" && b["local"] == true).unwrap()["id"].as_str().unwrap();
@@ -986,414 +873,13 @@ async fn test_tags_and_cross_book_search_with_visibility_isolation() {
 
 }
 
-#[tokio::test]
-#[ignore = "upstream PR adds routes not mounted by this compatibility preview"]
-async fn test_upload_all_five_formats_and_security_rejections() {
-    let env = TestEnv::new();
-    let router = build_router(env.state(false, Some(MockRunner::new(true, None))));
 
-    // 1a. TXT (GB18030 Chinese chapters)
-    let zh_txt = "第一章 导论\n\n这是中文第一章正文。\n\n第二章 方法\n\n这是中文第二章正文。";
-    let (gb_bytes, _, _) = GB18030.encode(zh_txt);
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=gb_book.txt",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(gb_bytes.into_owned()),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["chapter_count"], 2);
-    assert_eq!(v["preview"]["chapter_title"], "第一章 导论");
-
-    // 1b. TXT (English chapters + no heading fallback)
-    let en_txt = "Chapter 1 Dawn\n\nFirst line.\n\nCHAPTER 2 Noon\n\nSecond line.";
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=en_book.txt",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(en_txt),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["chapter_count"], 2);
-
-    let plain_txt = "Paragraph one without chapter markers.\n\nParagraph two.";
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=plain.txt",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(plain_txt),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["chapter_count"], 1);
-
-    // 2. Markdown with frontmatter, quote, list, and code fence containing `#`
-    let md = "---\ntitle: 密码学笔记\nauthor: 测试作者\n---\n\n# 密码学笔记\n\n## 第一节 公钥\n\n> 安全来自数学困难性。\n\n- RSA\n- 椭圆曲线\n\n```python\n# not a heading\nx = 1\n```\n\n## 第二节 签名\n\n数字签名确保不可否认性。\n";
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=crypto.md",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(md),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["title"], "密码学笔记");
-    assert_eq!(v["author"], "测试作者");
-    assert_eq!(v["chapter_count"], 2);
-    let kinds: Vec<&str> = v["preview"]["blocks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| b["kind"].as_str().unwrap())
-        .collect();
-    assert!(kinds.contains(&"heading"));
-    assert!(kinds.contains(&"quote"));
-    assert!(kinds.contains(&"list"));
-    assert!(kinds.contains(&"paragraph"));
-
-    // 3. Synthetic EPUB with cover image and 2 spine chapters
-    let png = valid_png_bytes();
-    let container_xml = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
-    let opf_xml = br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB Synthetic</dc:title><dc:creator>Ada Lovelace</dc:creator></metadata><manifest><item id="cov" href="images/cover.png" media-type="image/png" properties="cover-image"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
-    let ch1 = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter One</h1><p>Hello &amp; welcome.</p><blockquote>A quote.</blockquote></body></html>"#;
-    let ch2 = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter Two</h1><ul><li>Item A</li></ul></body></html>"#;
-    let epub_bytes = make_zip(&[
-        ("META-INF/container.xml", container_xml),
-        ("OEBPS/content.opf", opf_xml),
-        ("OEBPS/images/cover.png", &png),
-        ("OEBPS/ch1.xhtml", ch1),
-        ("OEBPS/ch2.xhtml", ch2),
-    ]);
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=sample.epub",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(epub_bytes),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["title"], "EPUB Synthetic");
-    assert_eq!(v["author"], "Ada Lovelace");
-    assert_eq!(v["has_cover"], true);
-    assert_eq!(v["chapter_count"], 2);
-    assert_eq!(v["preview"]["blocks"][1]["text"], "Hello & welcome.");
-
-    // 4. Synthetic DOCX with core.xml + styles.xml + Heading1 + list + paragraph
-    let core_xml = br#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>DOCX Study</dc:title><dc:creator>Alan Turing</dc:creator></cp:coreProperties>"#;
-    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="CustomH1"><w:name w:val="heading 1"/></w:style></w:styles>"#;
-    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="CustomH1"/></w:pPr><w:r><w:t>First Part</w:t></w:r></w:p><w:p><w:r><w:t>Computability matters.</w:t></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr><w:r><w:t>List point</w:t></w:r></w:p><w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Second Part</w:t></w:r></w:p><w:p><w:r><w:t>Closing note.</w:t></w:r></w:p></w:body></w:document>"#;
-    let docx_bytes = make_zip(&[
-        ("docProps/core.xml", core_xml),
-        ("word/styles.xml", styles_xml),
-        ("word/document.xml", doc_xml),
-    ]);
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=study.docx",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(docx_bytes),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["title"], "DOCX Study");
-    assert_eq!(v["author"], "Alan Turing");
-    assert_eq!(v["chapter_count"], 2);
-    assert_eq!(v["preview"]["blocks"][2]["kind"], "list");
-
-    // 5a. Valid OpenBook ZIP (nested folder + __MACOSX ignored + valid PNG & static SVG)
-    let good_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100"/></svg>"#;
-    let good_zip = make_zip(&[
-        ("__MACOSX/._junk", b"ignore me"),
-        ("测试书/数据/项目.json", r#"{"title":"标准归档书","author":"原著者","tags":["哲学"]}"#.as_bytes()),
-        ("测试书/数据/原文/C001.json", r#"[{"id":"C001-B0001","kind":"heading","level":1,"text":"Hello"},{"id":"C001-B0002","kind":"paragraph","text":"World"}]"#.as_bytes()),
-        ("测试书/数据/V1/C001.json", r#"{"C001-B0001":"你好","C001-B0002":"世界"}"#.as_bytes()),
-        ("测试书/数据/资源/封面.svg", good_svg),
-        ("测试书/数据/资源/fig.png", &png),
-    ]);
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=archive.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(good_zip),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["title"], "标准归档书");
-    assert_eq!(v["has_cover"], true);
-    assert_eq!(v["has_translation"], true);
-
-    // 5b. Zip-slip rejected
-    let slip_zip = make_zip(&[("../evil.txt", b"boom")]);
-    let (st, _, _) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=slip.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(slip_zip),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    // 5c. Zip-bomb (20 MiB zero file compressed to ~20 KiB) rejected with 413
-    let huge_zeros = vec![0u8; 18 * 1024 * 1024];
-    let bomb_zip = make_zip(&[("数据/原文/C001.json", &huge_zeros)]);
-    assert!(bomb_zip.len() < 100 * 1024);
-    let (st, _, _) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=bomb.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(bomb_zip),
-    )
-    .await;
-    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
-
-    // 5d. Malicious SVG & fake PNG magic rejected
-    assert!(validate_static_svg(br#"<svg><script>alert(1)</script></svg>"#).is_err());
-    assert!(validate_static_svg(br#"<svg onload="alert(1)"></svg>"#).is_err());
-    assert!(validate_static_svg(br#"<!DOCTYPE svg [<!ENTITY xxe "bad">]><svg/>"#).is_err());
-
-    let bad_svg_zip = make_zip(&[
-        ("数据/原文/C001.json", br#"[{"id":"C001-B0001","kind":"paragraph","text":"Hi"}]"#),
-        ("数据/资源/封面.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
-    ]);
-    let (st, _, _) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=badsvg.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(bad_svg_zip),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let fake_png_zip = make_zip(&[
-        ("数据/原文/C001.json", br#"[{"id":"C001-B0001","kind":"paragraph","text":"Hi"}]"#),
-        ("数据/资源/封面.png", b"NOT A PNG FILE"),
-    ]);
-    let (st, _, _) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=fakepng.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(fake_png_zip),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-#[ignore = "upstream PR adds routes not mounted by this compatibility preview"]
-async fn test_upload_submit_local_mock_pr_conflicts_and_site_only_isolation() {
-    let env = TestEnv::new();
-
-    // Site-only mode disables upload
-    let site_only_router = build_router(env.state(true, Some(MockRunner::new(true, None))));
-    let (st, _, status_val) = send_json(
-        &site_only_router,
-        Method::GET,
-        "/api/library/upload/status",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(status_val["enabled"], false);
-    let (st, _, _) = send_req(
-        &site_only_router,
-        Method::POST,
-        "/api/library/upload/preview?filename=a.txt",
-        loopback(),
-        vec![("x-obl", "1")],
-        Body::from("hello"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Workspace mode with mock gh/git runner
-    let mock = MockRunner::new(true, None);
-    let router = build_router(env.state(false, Some(mock.clone())));
-
-    let (st, _, up_status) = send_json(
-        &router,
-        Method::GET,
-        "/api/library/upload/status",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(up_status["enabled"], true);
-    assert_eq!(up_status["gh"]["authenticated"], true);
-    assert_eq!(up_status["gh"]["username"], "mock-user");
-
-    // Preview a markdown book
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=ai_primer.md",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from("# AI Primer\n\nNeural networks learn representations."),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let prev: Value = serde_json::from_slice(&body).unwrap();
-    let stage_id = prev["stage_id"].as_str().unwrap().to_string();
-
-    // Missing rights_confirmed when submit_pr=true -> 400
-    let (st, _, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/library/upload/submit",
-        loopback(),
-        None,
-        Some(json!({
-            "stage_id": stage_id,
-            "title": "人工智能导论测试",
-            "author": "测试",
-            "edition": "V1",
-            "tags": ["人工智能", "数学"],
-            "rights_confirmed": false,
-            "submit_pr": true
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    // Valid submit with mock PR workflow -> 200 + PR URL + book immediately on shelf
-    let (st, _, sub) = send_json(
-        &router,
-        Method::POST,
-        "/api/library/upload/submit",
-        loopback(),
-        None,
-        Some(json!({
-            "stage_id": stage_id,
-            "title": "人工智能导论测试",
-            "author": "测试",
-            "edition": "V1",
-            "tags": ["人工智能", "数学"],
-            "rights_confirmed": true,
-            "submit_pr": true
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        sub["pr_url"],
-        "https://github.com/Jangtsorngnan/openbook-library/pull/999"
-    );
-    assert_eq!(sub["fork_repo"], "mock-user/openbook-library");
-    assert!(sub["branch"].as_str().unwrap().starts_with("add-book/"));
-    assert_eq!(sub["tags"], json!(["数学", "人工智能"]));
-
-    let cmds = mock.recorded();
-    assert!(cmds.iter().any(|c| c.starts_with("gh repo fork ")));
-    assert!(cmds.iter().any(|c| c.starts_with("gh repo clone ")));
-    assert!(cmds.iter().any(|c| c.starts_with("git checkout -b add-book/")));
-    assert!(cmds.iter().any(|c| c.starts_with("git push -u fork ")));
-    assert!(cmds.iter().any(|c| c.starts_with("gh pr create ")));
-
-    // Duplicate book name rejected with 409
-    let (_, _, body2) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=dup.md",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from("# 人工智能导论测试\n\nDuplicate body."),
-    )
-    .await;
-    let prev2: Value = serde_json::from_slice(&body2).unwrap();
-    assert_eq!(prev2["conflict"], true);
-    let (st, _, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/library/upload/submit",
-        loopback(),
-        None,
-        Some(json!({
-            "stage_id": prev2["stage_id"].as_str().unwrap(),
-            "title": "人工智能导论测试",
-            "author": "",
-            "edition": "V1",
-            "tags": [],
-            "rights_confirmed": false,
-            "submit_pr": false
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
-    // Upstream conflict test: mock upstream already has "上游已有书"
-    let conflict_mock = MockRunner::new(true, Some("上游已有书"));
-    let conflict_router = build_router(env.state(false, Some(conflict_mock)));
-    let (_, _, body3) = send_req(
-        &conflict_router,
-        Method::POST,
-        "/api/library/upload/preview?filename=up.md",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from("# 上游已有书\n\nBody."),
-    )
-    .await;
-    let prev3: Value = serde_json::from_slice(&body3).unwrap();
-    let (st, _, _) = send_json(
-        &conflict_router,
-        Method::POST,
-        "/api/library/upload/submit",
-        loopback(),
-        None,
-        Some(json!({
-            "stage_id": prev3["stage_id"].as_str().unwrap(),
-            "title": "上游已有书",
-            "author": "",
-            "edition": "V1",
-            "tags": [],
-            "rights_confirmed": true,
-            "submit_pr": true
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert!(!env.workspace_dir.join("上游已有书").exists());
-}
 
 #[tokio::test]
 async fn test_real_tcp_chunked_streaming_body_limit() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = TestEnv::new();
-    let router = build_router(env.state(false, None));
+    let router = build_router(env.state(false));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1490,7 +976,7 @@ async fn test_vector_shard_persistence_invalidation_and_model_isolation() {
     );
 
     let mock1 = MockConceptEmbedder::new("v1");
-    let st1 = env.state_with_embedder(false, None, Some(mock1.clone()));
+    let st1 = env.state_with_embedder(false, Some(mock1.clone()));
     let books = st1.all_indexable_books();
     let book_id = books[0].1.id.clone();
     st1.vector_engine.trigger_sync_all(books.clone());
@@ -1506,7 +992,7 @@ async fn test_vector_shard_persistence_invalidation_and_model_isolation() {
 
     // Restart with fresh engine using same model -> must load from .bin shard with ZERO embed calls!
     let mock1_reload = MockConceptEmbedder::new("v1");
-    let st2 = env.state_with_embedder(false, None, Some(mock1_reload.clone()));
+    let st2 = env.state_with_embedder(false, Some(mock1_reload.clone()));
     st2.vector_engine.trigger_sync_all(st2.all_indexable_books());
     st2.vector_engine.wait_idle();
     assert_eq!(
@@ -1538,7 +1024,7 @@ async fn test_vector_shard_persistence_invalidation_and_model_isolation() {
 
     // Different model slug writes into isolated directory without touching mock_v1!
     let mock2 = MockConceptEmbedder::new("v2");
-    let st3 = env.state_with_embedder(false, None, Some(mock2.clone()));
+    let st3 = env.state_with_embedder(false, Some(mock2.clone()));
     st3.vector_engine.trigger_sync_all(st3.all_indexable_books());
     st3.vector_engine.wait_idle();
     assert_eq!(mock2.calls(), 1);
@@ -1686,545 +1172,7 @@ fn test_real_local_onnx_multilingual_semantic_retrieval() {
     println!("Q3 (ZH -> EN Central Bank) scores: {:?}", s3);
     assert!(s3[2] > s3[0] && s3[2] > s3[1] && s3[2] > s3[3], "Q3 scores: {:?}", s3);
 }
-#[test]
-fn test_isbn_normalization_validation_and_epub_extraction() {
-    use openbook_server::catalog::{extract_epub_isbn, normalize_isbn, validate_and_clean_isbn};
 
-    assert_eq!(normalize_isbn("978-7-100-12345-6"), "9787100123456");
-    assert_eq!(normalize_isbn("ISBN: 978 7 100 12345 6"), "9787100123456");
-    assert_eq!(normalize_isbn("urn:isbn:0-8044-2957-x"), "080442957X");
-    assert_eq!(normalize_isbn("ISBN：978-0-13-468599-1"), "9780134685991");
-
-    assert_eq!(validate_and_clean_isbn("").unwrap(), "");
-    assert_eq!(
-        validate_and_clean_isbn("ISBN: 978-7-100-12345-6").unwrap(),
-        "978-7-100-12345-6"
-    );
-    assert_eq!(
-        validate_and_clean_isbn("0-8044-2957-x").unwrap(),
-        "0-8044-2957-X"
-    );
-    assert!(validate_and_clean_isbn("978-ABC-123").is_err());
-    assert!(validate_and_clean_isbn("0X04429571").is_err());
-    assert!(validate_and_clean_isbn(&"9".repeat(40)).is_err());
-
-    assert_eq!(
-        extract_epub_isbn("urn:isbn:978-0-13-468599-1", false).as_deref(),
-        Some("978-0-13-468599-1")
-    );
-    assert_eq!(
-        extract_epub_isbn("0-8044-2957-x", false).as_deref(),
-        Some("0-8044-2957-X")
-    );
-    assert_eq!(extract_epub_isbn("urn:uuid:550e8400-e29b-41d4-a716-446655440000", false), None);
-}
-
-#[tokio::test]
-#[ignore = "upstream PR adds routes not mounted by this compatibility preview"]
-async fn test_dual_mode_exact_search_and_metadata_editing() {
-    let env = TestEnv::new();
-    env.add_local_book(
-        "精神现象学导读",
-        json!({
-            "title": "精神现象学导读",
-            "author": "黑格尔研究社",
-            "isbn": "978-7-100-12345-6",
-            "tags": ["哲学", "历史"]
-        }),
-        &[(
-            "C001",
-            json!([
-                {"id": "C001-B0001", "kind": "heading", "level": 1, "text": "Absolute Spirit Chapter"},
-                {"id": "C001-B0002", "kind": "paragraph", "text": "Dialectical negation transforms consciousness."}
-            ]),
-        )],
-        &[(
-            "V1",
-            "C001",
-            json!({
-                "C001-B0001": "绝对精神导论",
-                "C001-B0002": "辩证否定推动意识走向自我认识。"
-            }),
-        )],
-    );
-    env.add_local_book(
-        "中央银行与流动性",
-        json!({
-            "title": "中央银行与流动性",
-            "author": "Walter Bagehot",
-            "isbn": "0-8044-2957-X",
-            "tags": ["金融学", "经济学"]
-        }),
-        &[(
-            "C001",
-            json!([
-                {"id": "C001-B0001", "kind": "heading", "level": 1, "text": "Lombard Street"},
-                {"id": "C001-B0002", "kind": "paragraph", "text": "Lend freely at a high rate against good collateral."}
-            ]),
-        )],
-        &[(
-            "V1",
-            "C001",
-            json!({
-                "C001-B0001": "伦巴第街",
-                "C001-B0002": "在恐慌时期以高利率向合格抵押品充分放贷。"
-            }),
-        )],
-    );
-
-    // Public site book
-    let pub_site_src = env.add_local_book(
-        "_pub_site_src",
-        json!({"title": "站内公开译本", "author": "开放译者", "isbn": "978-7-300-54321-0", "tags": ["文学"]}),
-        &[(
-            "C001",
-            json!([{"id": "C001-B0001", "kind": "paragraph", "text": "Public site prose."}]),
-        )],
-        &[("V1", "C001", json!({"C001-B0001": "站内公开散文片段。"}))],
-    );
-    import_site_book(
-        &pub_site_src,
-        &env.books_dir,
-        &env.data_dir,
-        "pub-site-book",
-        "站内公开译本",
-        "开放译者",
-        "V1",
-        "C001",
-        1,
-        true,
-    )
-    .unwrap();
-    fs::remove_dir_all(&pub_site_src).unwrap();
-
-    // Unpublished site draft with unique secret title, author, ISBN, and content
-    let draft_src = env.add_local_book(
-        "_draft_site_src",
-        json!({"title": "机密草稿书名XYZ", "author": "秘密作者ABC", "isbn": "978-9-999-88888-7", "tags": ["密码学"]}),
-        &[(
-            "C001",
-            json!([{"id": "C001-B0001", "kind": "paragraph", "text": "HIDDEN_DRAFT_CONTENT_777"}]),
-        )],
-        &[("V1", "C001", json!({"C001-B0001": "未上架正文秘密词 HIDDEN_DRAFT_CONTENT_777"}))],
-    );
-    import_site_book(
-        &draft_src,
-        &env.books_dir,
-        &env.data_dir,
-        "secret-draft-book",
-        "机密草稿书名XYZ",
-        "秘密作者ABC",
-        "V1",
-        "C001",
-        0,
-        false,
-    )
-    .unwrap();
-    fs::remove_dir_all(&draft_src).unwrap();
-
-    set_password(&env.data_dir.join("account.json"), "dual-search-admin-2026").unwrap();
-    let state = env.state(false, None);
-    state.vector_engine.trigger_sync_all(state.all_indexable_books());
-    state.vector_engine.wait_idle();
-    let router = build_router(state);
-
-    // 1. Verify /api/books returns isbn
-    let (st, _, books_resp) = send_json(&router, Method::GET, "/api/books", loopback(), None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let books = books_resp["books"].as_array().unwrap();
-    let hegel = books.iter().find(|b| b["title"] == "精神现象学导读").unwrap();
-    let hegel_id = hegel["id"].as_str().unwrap().to_string();
-    assert_eq!(hegel["isbn"], "978-7-100-12345-6");
-
-    // 2. Invalid mode / field rejected with 400
-    let (st, _, _) = send_json(&router, Method::GET, "/api/search?mode=fuzzy&q=test", loopback(), None, None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    let (st, _, _) = send_json(&router, Method::GET, "/api/search?mode=exact&field=bogus&q=test", loopback(), None, None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    // 3. Exact search by title
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=title&q=%E7%B2%BE%E7%A5%9E%E7%8E%B0%E8%B1%A1%E5%AD%A6&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["mode"], "exact");
-    assert_eq!(r["field"], "title");
-    assert_eq!(r["matched_book_ids"], json!([hegel_id]));
-    assert_eq!(r["matched_books"][0]["match_fields"], json!(["书名"]));
-    assert!(r["hits"].as_array().unwrap().is_empty());
-
-    // 4. Exact search by author (case-insensitive) + field isolation
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=author&q=walter+bagehot&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 1);
-    assert_eq!(r["matched_books"][0]["title"], "中央银行与流动性");
-    assert_eq!(r["matched_books"][0]["match_fields"], json!(["作者"]));
-
-    // Author query with field=title must NOT match
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=title&q=walter+bagehot&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 0);
-
-    // 5. Exact search by ISBN (normalized: with hyphens, without hyphens, spaces, ISBN: prefix, ISBN-10 lowercase x)
-    for q in [
-        "978-7-100-12345-6",
-        "9787100123456",
-        "978%207%20100%2012345%206",
-        "ISBN:978-7-100-12345-6",
-        "100123456",
-    ] {
-        let (st, _, r) = send_json(
-            &router,
-            Method::GET,
-            &format!("/api/search?mode=exact&field=isbn&q={}&shelf=local", q),
-            loopback(),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "ISBN query failed: {}", q);
-        assert_eq!(r["matched_book_ids"], json!([hegel_id]), "query={}", q);
-        assert_eq!(r["matched_books"][0]["match_fields"], json!(["ISBN"]));
-    }
-
-    // ISBN-10 with lowercase x
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=all&q=080442957x&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 1);
-    assert_eq!(r["matched_books"][0]["title"], "中央银行与流动性");
-    assert_eq!(r["matched_books"][0]["match_fields"], json!(["ISBN"]));
-
-    // 6. Exact search by bilingual content (Chinese translation, English original, chapter title)
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=content&q=%E8%BE%A9%E8%AF%81%E5%90%A6%E5%AE%9A&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 1);
-    assert_eq!(r["hits"][0]["side"], "translation");
-    assert_eq!(r["hits"][0]["block_id"], "C001-B0002");
-
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=content&q=collateral&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 1);
-    assert_eq!(r["hits"][0]["side"], "original");
-
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=content&q=%E7%BB%9D%E5%AF%B9%E7%B2%BE%E7%A5%9E%E5%AF%BC%E8%AE%BA&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["hits"][0]["side"], "title");
-
-    // 7. Tag + exact search intersection
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&q=%E8%BE%A9%E8%AF%81%E5%90%A6%E5%AE%9A&tags=%E9%87%91%E8%9E%8D%E5%AD%A6&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["total_books"], 0);
-
-    // 8. Unpublished site book isolation: guest cannot find secret title, author, ISBN, or content
-    for q in [
-        "%E6%9C%BA%E5%AF%86%E8%8D%89%E7%A8%BF%E4%B9%A6%E5%90%8DXYZ",
-        "%E7%A7%98%E5%AF%86%E4%BD%9C%E8%80%85ABC",
-        "9789999888887",
-        "HIDDEN_DRAFT_CONTENT_777",
-    ] {
-        let (st, _, r) = send_json(
-            &router,
-            Method::GET,
-            &format!("/api/search?mode=exact&q={}&shelf=site", q),
-            loopback(),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(r["total_books"], 0, "guest leaked draft for q={}", q);
-    }
-
-    // 9. PUT /api/book/{key}/metadata on local book + validation + PUT /tags backward compatibility
-    let (st, _, _) = send_json(
-        &router,
-        Method::PUT,
-        &format!("/api/book/{}/metadata", hegel_id),
-        loopback(),
-        None,
-        Some(json!({"isbn": "BAD-ISBN-CHARS!!"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let (st, _, upd) = send_json(
-        &router,
-        Method::PUT,
-        &format!("/api/book/{}/metadata", hegel_id),
-        loopback(),
-        None,
-        Some(json!({
-            "author": "G. W. F. 黑格尔",
-            "isbn": "978-7-100-99999-1",
-            "tags": ["哲学"]
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(upd["author"], "G. W. F. 黑格尔");
-    assert_eq!(upd["isbn"], "978-7-100-99999-1");
-    assert_eq!(upd["tags"], json!(["哲学"]));
-
-    // Immediately searchable by the new ISBN and author
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=isbn&q=9787100999991&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["matched_book_ids"], json!([hegel_id]));
-
-    // Legacy PUT /api/book/{key}/tags preserves author & isbn
-    let (st, _, t_upd) = send_json(
-        &router,
-        Method::PUT,
-        &format!("/api/book/{}/tags", hegel_id),
-        loopback(),
-        None,
-        Some(json!({"tags": ["历史", "哲学"]})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(t_upd["tags"], json!(["历史", "哲学"]));
-    let (_, _, meta_after) = send_json(
-        &router,
-        Method::GET,
-        &format!("/api/book/{}", hegel_id),
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(meta_after["author"], "G. W. F. 黑格尔");
-    assert_eq!(meta_after["isbn"], "978-7-100-99999-1");
-
-    // 10. Site metadata edit requires admin; after login admin can edit site metadata & search draft
-    let (st, _, _) = send_json(
-        &router,
-        Method::PUT,
-        "/api/book/pub-site-book/metadata",
-        loopback(),
-        None,
-        Some(json!({"isbn": "978-7-300-11111-2"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, login_hdrs, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/login",
-        loopback(),
-        None,
-        Some(json!({"password": "dual-search-admin-2026"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let cookie = login_hdrs
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    let (st, _, site_upd) = send_json(
-        &router,
-        Method::PUT,
-        "/api/book/pub-site-book/metadata",
-        loopback(),
-        Some(&cookie),
-        Some(json!({"author": "开放书库编委会", "isbn": "978-7-300-11111-2"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(site_upd["author"], "开放书库编委会");
-    assert_eq!(site_upd["isbn"], "978-7-300-11111-2");
-
-    // Admin can exact-search unpublished draft by ISBN
-    let (st, _, r) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=isbn&q=9789999888887&shelf=site",
-        loopback(),
-        Some(&cookie),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(r["matched_book_ids"], json!(["secret-draft-book"]));
-
-    // 11. Pure semantic mode explicitly returns mode="semantic" and has no exact fallback
-    let (st, _, sem) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=semantic&q=concept_alpha_philosophy&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(sem["mode"], "semantic");
-    assert_eq!(sem["matched_book_ids"], json!([hegel_id]));
-}
-
-#[tokio::test]
-#[ignore = "upstream PR adds routes not mounted by this compatibility preview"]
-async fn test_upload_epub_and_zip_isbn_extraction_and_submit() {
-    let env = TestEnv::new();
-    let router = build_router(env.state(false, Some(MockRunner::new(false, None))));
-
-    // EPUB with both a UUID identifier and an ISBN identifier -> must extract ISBN cleanly
-    let container_xml = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
-    let opf_xml = br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Effective Rust Guide</dc:title><dc:creator>Jane Systems</dc:creator><dc:identifier>urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier><dc:identifier opf:scheme="ISBN">urn:isbn:978-0-13-468599-1</dc:identifier></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#;
-    let ch1 = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>Ownership guarantees memory safety.</p></body></html>"#;
-    let epub_bytes = make_zip(&[
-        ("META-INF/container.xml", container_xml),
-        ("OEBPS/content.opf", opf_xml),
-        ("OEBPS/ch1.xhtml", ch1),
-    ]);
-
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=rust_guide.epub",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(epub_bytes),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let prev: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(prev["isbn"], "978-0-13-468599-1");
-
-    // Submit and verify ISBN is persisted and immediately exact-searchable
-    let (st, _, sub) = send_json(
-        &router,
-        Method::POST,
-        "/api/library/upload/submit",
-        loopback(),
-        None,
-        Some(json!({
-            "stage_id": prev["stage_id"].as_str().unwrap(),
-            "title": "Effective Rust Guide",
-            "author": "Jane Systems",
-            "isbn": prev["isbn"].as_str().unwrap(),
-            "edition": "V1",
-            "tags": ["人工智能"],
-            "rights_confirmed": false,
-            "submit_pr": false
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(sub["isbn"], "978-0-13-468599-1");
-
-    let (st, _, exact) = send_json(
-        &router,
-        Method::GET,
-        "/api/search?mode=exact&field=isbn&q=9780134685991&shelf=local",
-        loopback(),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(exact["total_books"], 1);
-    assert_eq!(exact["matched_books"][0]["title"], "Effective Rust Guide");
-
-    // Standard OpenBook ZIP preserves isbn from 数据/项目.json
-    let zip_with_isbn = make_zip(&[
-        (
-            "归档测试/数据/项目.json",
-            r#"{"title":"归档带ISBN书","author":"编者","isbn":"978-7-100-09999-8","tags":["历史"]}"#.as_bytes(),
-        ),
-        (
-            "归档测试/数据/原文/C001.json",
-            r#"[{"id":"C001-B0001","kind":"paragraph","text":"Archive content."}]"#.as_bytes(),
-        ),
-    ]);
-    let (st, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/api/library/upload/preview?filename=with_isbn.zip",
-        loopback(),
-        vec![("x-obl", "1"), ("content-type", "application/octet-stream")],
-        Body::from(zip_with_isbn),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let prev_zip: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(prev_zip["isbn"], "978-7-100-09999-8");
-}
 #[tokio::test]
 async fn test_query_only_vector_mode_and_status_readonly_flag() {
     let env = TestEnv::new();
@@ -2264,7 +1212,7 @@ async fn test_query_only_vector_mode_and_status_readonly_flag() {
 
     // Step 1: Build shard normally using MockConceptEmbedder("ro-v1")
     let mock_build = MockConceptEmbedder::new("ro-v1");
-    let st_build = env.state_with_embedder(true, None, Some(mock_build.clone()));
+    let st_build = env.state_with_embedder(true, Some(mock_build.clone()));
     let books = st_build.all_indexable_books();
     st_build.vector_engine.trigger_sync_all(books.clone());
     st_build.vector_engine.wait_idle();
@@ -2292,8 +1240,6 @@ async fn test_query_only_vector_mode_and_status_readonly_flag() {
         books_dir: env.books_dir.clone(),
         workspace: None,
         direct: false,
-        upstream_repo: "Jangtsorngnan/openbook-library".to_string(),
-        command_runner: None,
         embedder: Some(mock_ro.clone()),
         vector_readonly: true,
     });

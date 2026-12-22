@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Linux-only, synthetic localhost benchmark; no real book data, no network services.
+"""OpenBook Rust reader benchmark on Linux; synthetic data and loopback only.
 
 Example:
-  python tools/benchmark_backends.py --python-app /path/to/python-app \
-      --rust-bin /path/to/openbook-server --web-dir /path/to/app/web
-Use a release Rust binary. The Python comparison uses a single normal service worker.
+  cargo build --manifest-path app/Cargo.toml --locked --release --no-default-features
+  python3 tools/benchmark_reader.py
+Use a release Rust binary. Python 3 is only the benchmark runner, not a server.
 The host's filesystem page cache is NOT dropped; startup measures a fresh process,
 not a guaranteed cold disk. Requests use loopback persistent HTTP/1.1 connections.
 """
@@ -30,7 +30,7 @@ def write_json(path, value):
 
 
 def fixture(root, books, chapters, paragraphs):
-    """Same deterministic site data for each backend; all content generated here."""
+    """Deterministic site data; all content generated here."""
     for book_no in range(books):
         key = f"synthetic-{book_no:03}"
         book = root / "books" / key
@@ -127,8 +127,8 @@ def workload(port, books, chapters, concurrency, samples):
     }
 
 
-def trial(kind, args, src, books, concurrency):
-    with tempfile.TemporaryDirectory(prefix=f"openbook-bench-{kind}-") as scratch:
+def trial(args, src, books, concurrency):
+    with tempfile.TemporaryDirectory(prefix="openbook-bench-") as scratch:
         scratch = Path(scratch)
         data = scratch / "site"
         shutil.copytree(src, data)
@@ -139,15 +139,9 @@ def trial(kind, args, src, books, concurrency):
             if key.startswith("OBL_"):
                 env.pop(key)
         env["OBL_DATA"] = str(data)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        base = ["serve", "--host", "127.0.0.1", "--port", str(port), "--site-only"]
-        if kind == "python":
-            command = [str(args.python_bin), "-B", str(args.python_app / "library.py"), *base]
-            cwd = args.python_app
-        else:
-            command = [str(args.rust_bin), "--web-dir", str(args.web_dir), *base]
-            cwd = args.web_dir.parent
+        command = [str(args.rust_bin), "--web-dir", str(args.web_dir), "serve",
+                   "--host", "127.0.0.1", "--port", str(port), "--site-only"]
+        cwd = args.web_dir.parent
         log_path = scratch / "server.log"
         with log_path.open("wb") as log:
             start = time.perf_counter()
@@ -157,12 +151,12 @@ def trial(kind, args, src, books, concurrency):
                 shelf_ms = None
                 while time.perf_counter() < deadline:
                     if proc.poll() is not None:
-                        raise RuntimeError(f"{kind} exited: {log_path.read_text(errors='replace')[-2000:]}")
+                        raise RuntimeError(f"Rust exited: {log_path.read_text(errors='replace')[-2000:]}")
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
                     try:
                         _, raw = get(conn, "/api/books")
                         if len(json.loads(raw)["books"]) != books:
-                            raise RuntimeError(f"{kind}: expected {books} synthetic books")
+                            raise RuntimeError(f"Rust: expected {books} synthetic books")
                         shelf_ms = (time.perf_counter() - start) * 1000
                         break
                     except (OSError, http.client.HTTPException):
@@ -170,7 +164,7 @@ def trial(kind, args, src, books, concurrency):
                     finally:
                         conn.close()
                 if shelf_ms is None:
-                    raise RuntimeError(f"{kind} startup timeout: {log_path.read_text(errors='replace')[-2000:]}")
+                    raise RuntimeError(f"Rust startup timeout: {log_path.read_text(errors='replace')[-2000:]}")
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
                     _, raw = get(conn, "/api/book/synthetic-000/chapter/C001")
@@ -179,13 +173,13 @@ def trial(kind, args, src, books, concurrency):
                     assert len(rows) == args.paragraphs + 1 and rows[1]["translated"].startswith("示例段落")
                 finally:
                     conn.close()
-                # Warm-up uses exactly the same fixed distribution in both engines.
+                # Warm-up is excluded from measured requests.
                 workload(port, books, args.chapters, concurrency, max(8, concurrency * 2))
                 before = read_metrics(proc.pid)
                 result = workload(port, books, args.chapters, concurrency, args.samples)
                 after = read_metrics(proc.pid)
                 result.update({
-                    "backend": kind, "books": books, "concurrency": concurrency,
+                    "books": books, "concurrency": concurrency,
                     "startup_shelf_ms": shelf_ms, "startup_chapter_ms": first_chapter_ms,
                     "cpu_s": max(0, after["cpu_s"] - before["cpu_s"]),
                     "warm_rss_kib": before["rss_kib"], "post_rss_kib": after["rss_kib"],
@@ -206,23 +200,22 @@ def grouped_summary(rows):
     results = []
     keys = ["startup_shelf_ms", "startup_chapter_ms", "p50_ms", "p95_ms",
             "requests_per_s", "cpu_s", "warm_rss_kib", "post_rss_kib", "peak_rss_kib", "threads"]
-    for backend in ("python", "rust"):
-        for books in sorted({r["books"] for r in rows}):
-            for concurrency in sorted({r["concurrency"] for r in rows}):
-                subset = [r for r in rows if (r["backend"], r["books"], r["concurrency"]) == (backend, books, concurrency)]
-                if subset:
-                    results.append({"backend": backend, "books": books, "concurrency": concurrency,
-                                    "repeat_count": len(subset),
-                                    **{key: round(statistics.median(r[key] for r in subset), 3) for key in keys}})
+    for books in sorted({r["books"] for r in rows}):
+        for concurrency in sorted({r["concurrency"] for r in rows}):
+            subset = [r for r in rows if (r["books"], r["concurrency"]) == (books, concurrency)]
+            if subset:
+                results.append({"books": books, "concurrency": concurrency,
+                                "repeat_count": len(subset),
+                                **{key: round(statistics.median(r[key] for r in subset), 3) for key in keys}})
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python-app", required=True, type=Path, help="directory containing Python library.py")
-    parser.add_argument("--python-bin", type=Path, default=Path(sys.executable))
-    parser.add_argument("--rust-bin", required=True, type=Path, help="compiled release CLI binary")
-    parser.add_argument("--web-dir", required=True, type=Path, help="single unchanged frontend asset directory")
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    parser.add_argument("--rust-bin", type=Path, default=app_dir / "target/release/openbook-server",
+                        help="compiled release CLI binary")
+    parser.add_argument("--web-dir", type=Path, default=app_dir / "web", help="reader asset directory")
     parser.add_argument("--books", nargs="+", type=int, default=[3, 30])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 5])
     parser.add_argument("--repeats", type=int, default=3)
@@ -231,15 +224,12 @@ def main():
     parser.add_argument("--paragraphs", type=int, default=30)
     parser.add_argument("--output", type=Path, help="write JSON report; stderr progress and stdout summary")
     args = parser.parse_args()
-    for attr in ("python_app", "rust_bin", "web_dir"):
-        setattr(args, attr, getattr(args, attr).resolve())
-    # Do not resolve the venv Python symlink, or Python loses its venv packages.
-    args.python_bin = args.python_bin.absolute()
+    args.rust_bin = args.rust_bin.resolve()
+    args.web_dir = args.web_dir.resolve()
     if not Path("/proc/self/stat").is_file():
         parser.error("this benchmark requires Linux /proc")
-    if not all([args.python_app.joinpath("library.py").is_file(), args.python_bin.is_file(),
-                args.rust_bin.is_file(), args.web_dir.joinpath("index.html").is_file()]):
-        parser.error("invalid Python app/executable, Rust executable or frontend directory")
+    if not args.rust_bin.is_file() or not os.access(args.rust_bin, os.X_OK) or not args.web_dir.joinpath("index.html").is_file():
+        parser.error("build Rust Release first or pass --rust-bin, and supply valid --web-dir")
     if min(args.books + args.concurrency + [args.repeats, args.samples, args.chapters, args.paragraphs]) < 1:
         parser.error("counts must be positive")
     if args.samples < max(args.concurrency):
@@ -251,18 +241,15 @@ def main():
             fixture(src, books, args.chapters, args.paragraphs)
             for concurrency in args.concurrency:
                 for repeat in range(args.repeats):
-                    # Alternate A/B order by trial to reduce order/cache bias.
-                    order = ("python", "rust") if repeat % 2 == 0 else ("rust", "python")
-                    for kind in order:
-                        result = trial(kind, args, src, books, concurrency)
-                        result["repeat"] = repeat + 1
-                        rows.append(result)
-                        print(f"{kind}: {books} books, {concurrency} clients, repeat {repeat + 1}, "
-                              f"p95 {result['p95_ms']:.2f} ms, RSS peak {result['peak_rss_kib']/1024:.1f} MiB",
-                              file=sys.stderr, flush=True)
+                    result = trial(args, src, books, concurrency)
+                    result["repeat"] = repeat + 1
+                    rows.append(result)
+                    print(f"{books} books, {concurrency} clients, repeat {repeat + 1}, "
+                          f"p95 {result['p95_ms']:.2f} ms, RSS peak {result['peak_rss_kib']/1024:.1f} MiB",
+                          file=sys.stderr, flush=True)
     report = {
         "system": {"platform": platform.platform(), "machine": platform.machine(),
-                   "cpu_count": os.cpu_count(), "python": platform.python_version()},
+                   "cpu_count": os.cpu_count()},
         "fixture": {"books": args.books, "chapters_per_book": args.chapters,
                     "paragraphs_per_chapter": args.paragraphs, "concurrency": args.concurrency,
                     "repeats": args.repeats, "samples": args.samples,
@@ -270,7 +257,7 @@ def main():
         "limitations": ["loopback HTTP, synthetic corpus, Linux /proc only",
                         "fresh process startup; no guaranteed cold filesystem cache",
                         "p50/p95 aggregate mixed requests; CPU/RSS only for service process",
-                        "does not represent Mido/ARM or real browser/remote network"],
+                        "does not establish ARM or real browser/remote-network performance"],
         "summary": grouped_summary(rows), "trials": rows,
     }
     output = json.dumps(report, indent=2, ensure_ascii=False)

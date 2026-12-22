@@ -1,10 +1,9 @@
 *
-!app.py
-!library.py
-!requirements.txt
-!core/
-!core/*.py
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
 !web/
-!web/*
+!web/**
 !demo/
 !demo/**

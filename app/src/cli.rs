@@ -8,7 +8,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 
 #[derive(Args, Debug)]
 pub struct ImportArgs {
@@ -170,7 +170,7 @@ fn collect_hashes(root: &Path, dir: &Path, hashes: &mut BTreeMap<String,String>)
         if file_type.is_dir() { collect_hashes(root,&path,hashes)?; }
         else if file_type.is_file() && path != root.join("book.json") {
             let key=path.strip_prefix(root).map_err(path_error)?.to_string_lossy().replace('\\',"/");
-            // The original Python save helper omits the final newline.
+            // Canonical imported JSON omits the final newline.
             // Normalize only generated chapter JSON, never caller source files or images.
             if key.starts_with("数据/原文/") || (key.starts_with("数据/") && !key.starts_with("数据/资源/")) {
                 if path.extension().and_then(|s|s.to_str())==Some("json") {
@@ -186,13 +186,13 @@ fn collect_hashes(root: &Path, dir: &Path, hashes: &mut BTreeMap<String,String>)
     Ok(())
 }
 
-// Python's default ensure_ascii=False, sort_keys=True encoding for the legacy digest.
-fn canonical_python_json(value: &Value) -> String {
+// Canonical import fingerprint JSON: UTF-8, sorted keys, fixed separators.
+fn canonical_import_json(value: &Value) -> String {
     match value {
-        Value::Array(items) => format!("[{}]",items.iter().map(canonical_python_json).collect::<Vec<_>>().join(", ")),
+        Value::Array(items) => format!("[{}]",items.iter().map(canonical_import_json).collect::<Vec<_>>().join(", ")),
         Value::Object(map) => {
             let mut keys=map.keys().collect::<Vec<_>>(); keys.sort();
-            format!("{{{}}}",keys.into_iter().map(|k|format!("{}: {}",json!(k),canonical_python_json(&map[k]))).collect::<Vec<_>>().join(", "))
+            format!("{{{}}}",keys.into_iter().map(|k|format!("{}: {}",json!(k),canonical_import_json(&map[k]))).collect::<Vec<_>>().join(", "))
         }
         _=>value.to_string(),
     }
@@ -245,7 +245,7 @@ fn run_job(data:&Path, job:&Job, apply:bool)->Result<Value>{
         &job.edition,&job.start,job.color,false)?;
     let staged=stage_books.join(&job.key);
     let mut meta=read_value(&staged.join("book.json"))?.as_object().ok_or("站内书目格式有误")?.clone();
-    // Match the Python metadata allowlist, avoiding private legacy ISBN/tags.
+    // Use the public metadata allowlist; never expose private fields.
     meta.retain(|key,_| matches!(key.as_str(),"id"|"title"|"author"|"edition"|"public"|"start"|"color"|"count"|"toc"|"public_tags"|"public_source"));
     let cover=openbook_server::store::cover_file(&job.source).and_then(|p|p.strip_prefix(&job.source).ok().map(|r|r.to_string_lossy().replace('\\',"/"))).map(Value::String).unwrap_or(Value::Null);
     let mut report=prepare_report(&staged,job,&meta,cover)?;
@@ -256,7 +256,7 @@ fn run_job(data:&Path, job:&Job, apply:bool)->Result<Value>{
         for field in ["public_tags","public_source"]{if let Some(v)=meta.get(field){discovery.insert(field.to_owned(),v.clone());}}
         let mut fingerprint=vec![json!(job.title),json!(job.author),json!(job.edition),meta["start"].clone(),meta["toc"].clone(),json!(hashes)];
         if !discovery.is_empty(){fingerprint.push(Value::Object(discovery));}
-        let digest=hex::encode(Sha256::digest(canonical_python_json(&Value::Array(fingerprint)).as_bytes()));
+        let digest=hex::encode(Sha256::digest(canonical_import_json(&Value::Array(fingerprint)).as_bytes()));
         meta.insert("work_id".into(),json!(work_id));
         meta.insert("import_digest".into(),json!(digest));
         if fs::symlink_metadata(&final_dir).is_ok(){
@@ -323,6 +323,63 @@ pub fn batch(data:&Path,args:BatchArgs)->Result<bool>{
     }
     println!("{}",serde_json::to_string_pretty(&json!({"mode":if args.apply{"apply"}else{"preview"},"items":reports})).map_err(path_error)?);
     Ok(failed)
+}
+
+// The old double-click importer now uses a native Rust prompt. Shell input
+// never becomes a command; paths and metadata remain literal data.
+fn prompt(label: &str) -> Result<String> {
+    print!("{}", label);
+    io::stdout().flush().map_err(path_error)?;
+    let mut input=String::new();
+    if io::stdin().read_line(&mut input).map_err(path_error)? == 0 {
+        return Err("输入已结束，未导入任何书籍".into());
+    }
+    Ok(input.trim().to_owned())
+}
+
+pub fn import_interactive(data: &Path) -> Result<bool> {
+    ensure_site_mode()?;
+    let raw=prompt("书籍文件夹路径：")?;
+    let raw=raw.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(&raw);
+    if raw.is_empty(){return Err("请填写书籍文件夹路径".into());}
+    let source=expand(Path::new(raw)).canonicalize().map_err(path_error)?;
+    let mut versions=Vec::new();
+    for item in fs::read_dir(source.join("数据")).map_err(path_error)? {
+        let item=item.map_err(path_error)?;
+        let name=item.file_name().to_string_lossy().into_owned();
+        if item.file_type().map_err(path_error)?.is_dir() && re_chapter_id().is_match(&name)
+            && !RESERVED_DATA_DIRS.contains(&name.as_str())
+            && chapter_names(&item.path()).is_ok_and(|names|!names.is_empty()) {
+            versions.push(name);
+        }
+    }
+    versions.sort();
+    if versions.is_empty(){return Err("找不到有效译本".into());}
+    println!("译本：{}",versions.join(" / "));
+    let edition=prompt("只导入一个版本，请输入版本名：")?;
+    if !versions.contains(&edition){return Err("版本无效".into());}
+    let info=project_info(&source);
+    let title=info.get("title").and_then(Value::as_str).filter(|s|!s.is_empty())
+        .unwrap_or_else(||source.file_name().and_then(|s|s.to_str()).unwrap_or("未命名"));
+    let author=info.get("author").and_then(Value::as_str).unwrap_or("");
+    let entered_title=prompt(&format!("正标题 [{}]：",title))?;
+    let entered_author=prompt(&format!("作者 [{}]：",author))?;
+    let mut job=make_job(Entry{book_id:"manual".into(),path:source.to_string_lossy().into_owned(),
+        edition,title:Some(if entered_title.is_empty(){title.to_owned()}else{entered_title}),
+        author:Some(if entered_author.is_empty(){author.to_owned()}else{entered_author}),
+        start:None,chapters:vec![]},Path::new(""),0)?;
+    let mut bytes=[0u8;8];rand::rngs::OsRng.fill_bytes(&mut bytes);
+    job.key=hex::encode(bytes);job.work_id=None;
+    let preview=run_job(data,&job,false)?;
+    println!("{}",serde_json::to_string_pretty(&preview).map_err(path_error)?);
+    if !prompt("确认导入未上架副本？输入 y 确认，其余取消：")?.eq_ignore_ascii_case("y") {
+        println!("已取消，书库未改动。");
+        return Ok(false);
+    }
+    let report=run_job(data,&job,true)?;
+    println!("{}",serde_json::to_string_pretty(&report).map_err(path_error)?);
+    println!("已导入独立副本。登录管理员后可以上架。");
+    Ok(false)
 }
 
 #[cfg(test)]

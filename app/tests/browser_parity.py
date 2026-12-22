@@ -1,16 +1,17 @@
 """Actual shared-frontend Chromium smoke tests for the Rust development server.
-Uses only disposable synthetic data and the Python fixture builder. See contract.py.
+Uses only disposable synthetic data. See contract.py.
 """
 import argparse
 import importlib.util
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from playwright.sync_api import expect, sync_playwright
-from contract import ROOT, server
+from contract import ROOT, server, write_json, PNG, IMAGE
 
 
 def original_test(name):
@@ -20,14 +21,38 @@ def original_test(name):
     return module
 
 
-def create_fixture(data, code):
-    env = {**os.environ, 'OBL_DATA': str(data), 'OBL_BOOKS_DIR': ''}
-    subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT/'app', env=env, check=True)
+def create_book(data, key, title, public=True, long=False):
+    book = data / "books" / key
+    chapters = ["C001", "C002", "C003"] if long else ["C001"]
+    write_json(book / "book.json", {
+        "id":key, "title":title, "author":"作者", "edition":"V1", "public":public,
+        "start":"C001", "color":1, "count":len(chapters),
+        "toc":[{"id":c,"title":c,"order":i+1} for i,c in enumerate(chapters)]
+    })
+    for c in chapters:
+        rows=[{"id":f"{c}-P{i:03}", "kind":"paragraph","text":("Read this paragraph "+str(i)+". ")*18}
+              for i in range(1,31 if long else 3)]
+        write_json(book/"数据/V1"/(c+".json"), {row["id"]:c+" 原始译文。"*30 for row in rows})
+        if long and c=="C001":
+            rows.append({"id":"C001-figure","kind":"figure","text":"图","image":IMAGE})
+        write_json(book/"数据/原文"/(c+".json"),rows)
+    if long:
+        r=book/"数据/资源";r.mkdir(parents=True)
+        (r/"封面.png").write_bytes(PNG);(r/IMAGE).write_bytes(PNG)
+
+
+def create_offline_fixture(data):
+    create_book(data,"test","离线测试书",long=True)
+    create_book(data,"private","未公开测试书",public=False,long=True)
+    salt=bytes(range(16))
+    digest=hashlib.scrypt(b"offline-regression-fixture",salt=salt,n=32768,r=8,p=3,maxmem=80*1024*1024)
+    write_json(data/"account.json",{"salt":salt.hex(),"hash":digest.hex()})
 
 
 def navigation(binary, automation, root):
     data = root/'navigation'
-    create_fixture(data, 'from app import ROOT,import_book; import_book(ROOT/"demo","first","第一本","作者","V1",public=True); import_book(ROOT/"demo","second","第二本","作者","V1",public=True)')
+    create_book(data,"first","第一本")
+    create_book(data,"second","第二本")
     module = original_test('reader-navigation-browser')
     with server(root, data, binary) as port:
         module.ReaderNavigation().exercise(automation, f'http://127.0.0.1:{port}')
@@ -36,8 +61,7 @@ def navigation(binary, automation, root):
 
 def offline(binary, automation, root):
     data = root/'offline'
-    module = original_test('offline-browser')
-    create_fixture(data, module.FIXTURE.split('@app.middleware')[0])
+    create_offline_fixture(data)
     with server(root, data, binary) as port:
         origin=f'http://127.0.0.1:{port}'
         browser=automation.chromium.launch(executable_path=os.getenv('OPENBOOK_CHROMIUM'), args=['--no-sandbox'])

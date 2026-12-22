@@ -1,7 +1,7 @@
-"""Actual HTTP interoperability test with synthetic data only.
+"""Rust HTTP transaction and restart tests with synthetic data only.
 
 Run from anywhere: python app/tests/transaction_parity.py --rust-bin /path/to/openbook-server
-Python and Rust are never running concurrently against the same data.
+Only one Rust server runs at a time against the temporary fixture.
 """
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
@@ -13,13 +13,11 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON_APP = next((p for p in (ROOT / "Python APP", ROOT / "python-app", ROOT / "app", ROOT / "APP") if (p / "app.py").is_file()), None)
-WEB = next((p for p in (ROOT / "APP/web", ROOT / "app/web", ROOT / "Python APP/web") if (p / "index.html").is_file()), None)
+WEB = ROOT / "app/web"
 PASSWORD = "fictional-密码-fixture"
 KEY = "cross-runtime"
 FIRST = "C001-P001"
@@ -80,10 +78,9 @@ def server(data, binary):
         port = sock.getsockname()[1]
     env = {key: val for key, val in os.environ.items() if not key.startswith("OBL_")}
     env.update(OBL_DATA=str(data), OBL_WEB_DIR=str(WEB))
-    args = ([str(binary), "serve", "--site-only", "--host", "127.0.0.1", "--port", str(port)] if binary else
-            [sys.executable, "-B", "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(port), "--no-access-log"])
+    args = [str(binary), "serve", "--site-only", "--host", "127.0.0.1", "--port", str(port)]
     with tempfile.TemporaryFile(mode="w+") as log:
-        proc = subprocess.Popen(args, cwd=PYTHON_APP, env=env, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(args, cwd=ROOT / "app", env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(200):
                 if proc.poll() is not None:
@@ -154,7 +151,7 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--rust-bin", required=True, type=Path)
     binary = parser.parse_args().rust_bin.resolve(strict=True)
-    assert PYTHON_APP and WEB, "Cannot locate existing Python backend and shared frontend."
+    assert (WEB / "index.html").is_file(), "Cannot locate shared frontend."
     with tempfile.TemporaryDirectory(prefix="openbook-cross-txn-") as tmp:
         data = Path(tmp)
         folder = fixture(data)
@@ -163,11 +160,11 @@ def main():
         original = folder / "数据/原文/C001.json"
         original_bytes = original.read_bytes()
 
-        # Python apply -> Rust undo, including an existing Unicode/DEL checksum
+        # Apply, restart and undo, including an existing Unicode/DEL checksum
         # and a previously absent translated chapter.
-        with server(data, None) as port:
+        with server(data, binary) as port:
             cookie = login(port)
-            t1 = checked_apply(port, cookie, "C001", first, data, edit(FIRST, BEFORE[FIRST], "Python改稿\x7f☃"))
+            t1 = checked_apply(port, cookie, "C001", first, data, edit(FIRST, BEFORE[FIRST], "首轮改稿\x7f☃"))
             t2 = checked_apply(port, cookie, "C002", missing, data, edit(EMPTY, "", "新增😀"))
         with server(data, binary) as port:
             cookie = login(port)
@@ -180,17 +177,17 @@ def main():
             assert apply(port, cookie, "C001", edit(FIRST, BEFORE[FIRST], "new"), edit(SECOND, "stale", "新[^A]"))[0] == 409
             assert read(first) == BEFORE
             assert not list((data / "contribution-undo").glob("*.json"))
-            print("PASS Python journal undo in Rust, absent file restore, denied guest, stale batch")
+            print("PASS journal undo across restart, absent file restore, denied guest, stale batch")
 
-            # Rust apply -> Python undo.
-            t3 = checked_apply(port, cookie, "C001", first, data, edit(FIRST, BEFORE[FIRST], "Rust改稿\x7f😀"))
-            t4 = checked_apply(port, cookie, "C002", missing, data, edit(EMPTY, "", "Rust新增"))
-        with server(data, None) as port:
+            # Apply again then undo after another restart.
+            t3 = checked_apply(port, cookie, "C001", first, data, edit(FIRST, BEFORE[FIRST], "再次改稿\x7f😀"))
+            t4 = checked_apply(port, cookie, "C002", missing, data, edit(EMPTY, "", "再次新增"))
+        with server(data, binary) as port:
             cookie = login(port)
             assert undo(port, cookie, "C001", t3)[0] == 200
             assert undo(port, cookie, "C002", t4)[0] == 200
             assert read(first) == BEFORE and not missing.exists()
-            print("PASS Rust journal undo in Python, absent file restore")
+            print("PASS reverse journal undo across restart, absent file restore")
 
         with server(data, binary) as port:
             cookie = login(port)

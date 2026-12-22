@@ -15,67 +15,58 @@ from urllib.request import urlopen
 from playwright.sync_api import sync_playwright
 
 APP = Path(__file__).resolve().parents[1]
-FIXTURE = '''
-from pathlib import Path
-import base64
-import os
-from app import app, DATA, import_book, save, set_password
-from fastapi.responses import Response
-import uvicorn
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
+from threading import Thread
+from contextlib import contextmanager
 
-root = DATA / "fixture"
-assets = root/"数据/资源"
-assets.mkdir(parents=True)
-png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVQIHWP4DwABBAEAmrcf0gAAAABJRU5ErkJggg==")
-(assets/"例图.png").write_bytes(png)
-(assets/"封面.png").write_bytes(png)
-for chapter in ("C001", "C002", "C003"):
-    rows = [{"id":f"{chapter}-P{i:03}", "kind":"paragraph", "text":("Read this paragraph " + str(i) + ". ")*18} for i in range(1, 31)]
-    save(root/"数据/原文"/(chapter+".json"), rows)
-    save(root/"数据/V1"/(chapter+".json"), {row["id"]:chapter+" 原始译文。"*30 for row in rows})
-    if chapter == "C001":
-        save(root/"数据/原文"/(chapter+".json"), rows + [
-            {"id":"C001-figure", "kind":"figure", "text":"图", "asset":"数据/资源/例图.png"}])
-import_book(root, "test", "离线测试书", "作者", "V1", public=True)
-import_book(root, "private", "未公开测试书", "作者", "V1")
-set_password("offline-regression-fixture")
 
-@app.middleware("http")
-async def record_reads(req, next):
-    if req.url.path.startswith("/api/book/test/chapter/"):
-        with (DATA/"requests.txt").open("a") as out:
-            out.write(req.url.path.rsplit("/", 1)[-1] + "\\n")
-        if req.url.path.endswith("/C002") and (DATA/"interrupt").exists():
-            return Response(status_code=503)
-    return await next(req)
-
-uvicorn.run(app, host="127.0.0.1", port=int(os.environ["OBL_TEST_PORT"]), log_level="error")
-'''
+@contextmanager
+def fault_proxy(port, data):
+    """Forward real Rust HTTP; selectively fail one chapter to test cache atomicity."""
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def forward(self):
+            if self.path.startswith("/api/book/test/chapter/"):
+                with (data/"requests.txt").open("a") as out:
+                    out.write(self.path.rsplit("/",1)[-1]+"\n")
+                if self.path.endswith("/C002") and (data/"interrupt").exists():
+                    self.send_response(503); self.send_header("Content-Length","0"); self.end_headers()
+                    return
+            conn=HTTPConnection("127.0.0.1",port,timeout=10)
+            try:
+                length=int(self.headers.get("Content-Length",0))
+                body=self.rfile.read(length) if length else None
+                headers={k:v for k,v in self.headers.items() if k.lower() not in ("host","connection")}
+                conn.request(self.command,self.path,body=body,headers=headers)
+                response=conn.getresponse(); payload=response.read()
+                self.send_response(response.status)
+                for k,v in response.getheaders():
+                    if k.lower() not in ("content-length","transfer-encoding","connection"):
+                        self.send_header(k,v)
+                self.send_header("Content-Length",str(len(payload)));self.end_headers()
+                self.wfile.write(payload)
+            finally:
+                conn.close()
+        do_GET=do_POST=do_PATCH=do_PUT=do_DELETE=forward
+    server=ThreadingHTTPServer(("127.0.0.1",0),Proxy)
+    worker=Thread(target=server.serve_forever,daemon=True);worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown();server.server_close();worker.join()
 
 
 class OfflineBrowser(unittest.TestCase):
     def test_offline_reader_and_atomic_refresh(self):
+        from browser_parity import create_offline_fixture
+        from contract import server
+        binary=Path(os.environ["OPENBOOK_RUST_BIN"]).resolve(strict=True)
         with tempfile.TemporaryDirectory() as tmp, sync_playwright() as automation:
-            data = Path(tmp)
-            with socket.socket() as port_hint:
-                port_hint.bind(("127.0.0.1", 0))
-                port = port_hint.getsockname()[1]
-            server = subprocess.Popen([sys.executable, "-c", FIXTURE], cwd=APP,
-                                      env=dict(os.environ, OBL_DATA=tmp, OBL_TEST_PORT=str(port)))
-            origin = f"http://127.0.0.1:{port}"
-            try:
-                for _ in range(100):
-                    try:
-                        if urlopen(origin, timeout=.25).status == 200:
-                            break
-                    except OSError:
-                        if server.poll() is not None:
-                            self.fail(f"test server exited: {server.returncode}")
-                        time.sleep(.08)
-                self.exercise(automation, origin, data)
-            finally:
-                server.terminate()
-                server.wait(timeout=10)
+            data=Path(tmp);create_offline_fixture(data)
+            with server(data,data,binary) as port, fault_proxy(port,data) as origin:
+                self.exercise(automation,origin,data)
 
     def exercise(self, automation, origin, data):
         browser = automation.chromium.launch(

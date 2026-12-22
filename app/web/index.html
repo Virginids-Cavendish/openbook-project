@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="icon" href="/web/icon.svg"><title>OpenBook Project</title><link rel="stylesheet" href="/web/style.css?v=11"><link rel="stylesheet" href="/web/reader.css?v=10"><script defer src="/web/reader.js?v=14"></script>
-<script defer src="/web/offline-client.js?v=1"></script><script defer src="/web/app.js?v=12"></script></head>
+<link rel="icon" href="/web/icon.svg"><title>OpenBook Project</title><link rel="stylesheet" href="/web/style.css?v=12"><link rel="stylesheet" href="/web/reader.css?v=10"><script defer src="/web/reader.js?v=14"></script>
+<script defer src="/web/offline-client.js?v=1"></script><script defer src="/web/app.js?v=13"></script></head>
 <body>
 <header id="shelfBar"><div class="bar">
 <a href="#/" class="logo" aria-label="返回书架"><svg width="32" height="28" viewBox="0 0 36 28" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"><path d="M18 7Q11 2 2 4v18q9-2 16 3 7-5 16-3V4Q25 2 18 7v18M6 8q5-1 9 2m6 0q4-3 9-2"/></svg><b>开放书库</b></a>
@@ -10,9 +10,7 @@
 </div></header>
 <main id="shelf">
 <div class="titlebar"><div><span class="small">OPEN BOOK LIBRARY</span><h1>书架<span id="amount"></span></h1></div>
-<label class="search"><svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="search" type="search" aria-label="搜索书架" placeholder="搜索书名、作者、标签或来源"></label></div>
-<label id="subject-filter" hidden>主题 <select id="subject"><option value="">全部主题</option></select></label>
-<details id="extra-filters"><summary>更多筛选</summary><label>作者 <select id="author"><option value="">全部作者</option></select></label><label>来源 <select id="source"><option value="">全部来源</option></select></label></details>
+<label class="search"><svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="search" type="search" aria-label="搜索书名、作者、标签或来源" autocomplete="off" placeholder="搜书"></label></div>
 <div id="grid"></div><p id="empty" role="status" hidden>暂无图书</p>
 </main>
 <div id="reader" hidden>

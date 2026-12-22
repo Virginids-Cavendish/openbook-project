@@ -1,6 +1,6 @@
 [package]
 name = "openbook-server"
-version = "0.2.0-dev.1"
+version = "0.2.0-dev.3"
 edition = "2024"
 description = "Rust backend for OpenBook Project"
 
@@ -11,15 +11,11 @@ semantic-cloud = ["dep:reqwest"]
 
 [dependencies]
 axum = { version = "0.8", features = ["json", "query"] }
-bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
-encoding_rs = "0.8"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 percent-encoding = "2"
-quick-xml = "0.37"
 rand = "0.8"
 regex = "1"
 rpassword = "7"
@@ -36,7 +32,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ort = { optional = true, version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
 reqwest = { optional = true, version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 tokenizers = { optional = true, version = "1.0.0", default-features = false, features = ["parallelism", "serialize", "convert", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts", "regex"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -50,8 +45,6 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.hmac]
-opt-level = 3
-[profile.dev.package.miniz_oxide]
 opt-level = 3
 
 [profile.release]
